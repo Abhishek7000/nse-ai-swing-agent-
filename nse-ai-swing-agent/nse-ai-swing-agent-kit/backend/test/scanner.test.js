@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { MAX_SYMBOLS, normalizeSymbols, scanSymbols } from "../src/scanner.js";
+import { MAX_SYMBOLS, normalizeSymbols, rankResults, scanSymbols } from "../src/scanner.js";
 
 const start = Date.UTC(2025, 0, 1, 4);
 const candles = Array.from({ length: 40 }, (_, index) => {
@@ -70,6 +70,41 @@ test("scanner rejects invalid risk settings before requesting any market data", 
       },
     }),
     /Capital must be/,
+  );
+  assert.equal(requested, false);
+});
+
+test("scanner ranks the five highest confluence scores and ignores failed symbols", () => {
+  const candidates = [
+    { symbol: "AAA", score: 55 },
+    { symbol: "BBB", score: 90 },
+    { symbol: "CCC", score: 75 },
+    { symbol: "DDD", score: 65 },
+    { symbol: "EEE", score: 80 },
+    { symbol: "FFF", score: 85 },
+    { symbol: "ERR", error: "no data" },
+  ];
+  assert.deepEqual(rankResults(candidates).map(({ symbol, rank }) => [symbol, rank]), [
+    ["BBB", 1],
+    ["FFF", 2],
+    ["EEE", 3],
+    ["CCC", 4],
+    ["DDD", 5],
+  ]);
+});
+
+test("scanner rejects invalid transaction-cost inputs before fetching data", async () => {
+  let requested = false;
+  await assert.rejects(
+    scanSymbols({
+      symbols: ["AAA"],
+      transactionCostPercent: 8,
+      fetchCandles: async () => {
+        requested = true;
+        return candles;
+      },
+    }),
+    /Transaction cost percent must be between 0 and 5/,
   );
   assert.equal(requested, false);
 });

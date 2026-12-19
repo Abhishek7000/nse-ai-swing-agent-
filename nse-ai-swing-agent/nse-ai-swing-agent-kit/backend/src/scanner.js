@@ -4,6 +4,7 @@ import { getCandles } from "./marketData.js";
 const MAX_SYMBOLS = 100;
 const DEFAULT_CONCURRENCY = 5;
 const SYMBOL_PATTERN = /^[A-Z0-9][A-Z0-9.&_-]{0,29}$/;
+const SUPPORTED_TIMEFRAMES = new Set(["1m", "5m", "15m", "1d", "1day", "daily"]);
 
 function normalizeSymbols(symbols) {
   if (!Array.isArray(symbols) || symbols.length === 0 || symbols.length > MAX_SYMBOLS) {
@@ -23,16 +24,26 @@ async function scanSymbols({
   timeframe = "1day",
   capital = 50000,
   riskPercent = 0.5,
+  transactionCostPercent = 0.05,
+  slippagePercent = 0.05,
   fetchCandles = getCandles,
   concurrency = DEFAULT_CONCURRENCY,
 }) {
   const tickers = normalizeSymbols(symbols);
-  if (typeof timeframe !== "string" || !/^[a-zA-Z0-9_-]{1,20}$/.test(timeframe)) {
-    throw new TypeError("Timeframe must be a non-empty identifier of at most 20 characters.");
+  if (typeof timeframe !== "string" || !SUPPORTED_TIMEFRAMES.has(timeframe)) {
+    throw new TypeError("Timeframe must be one of 1m, 5m, 15m, or 1day.");
   }
   validateRiskInputs(capital, riskPercent);
   if (!Number.isInteger(concurrency) || concurrency < 1) {
     throw new TypeError("Scanner concurrency must be a positive integer.");
+  }
+  for (const [name, value] of [
+    ["Transaction cost percent", transactionCostPercent],
+    ["Slippage percent", slippagePercent],
+  ]) {
+    if (typeof value !== "number" || !Number.isFinite(value) || value < 0 || value > 5) {
+      throw new TypeError(`${name} must be between 0 and 5.`);
+    }
   }
 
   const results = Array(tickers.length);
@@ -46,7 +57,13 @@ async function scanSymbols({
         const candles = await fetchCandles(symbol, timeframe);
         results[index] = {
           symbol,
-          ...analyzeCandles(candles, { capital, riskPercent, timeframe }),
+          ...analyzeCandles(candles, {
+            capital,
+            riskPercent,
+            timeframe,
+            transactionCostPercent,
+            slippagePercent,
+          }),
         };
       } catch (error) {
         results[index] = { symbol, error: error.message || "Unable to analyze symbol." };
@@ -61,4 +78,20 @@ async function scanSymbols({
   return results;
 }
 
-export { DEFAULT_CONCURRENCY, MAX_SYMBOLS, normalizeSymbols, scanSymbols };
+function rankResults(results, limit = 5) {
+  if (!Number.isInteger(limit) || limit < 1) throw new TypeError("Ranking limit must be a positive integer.");
+  return results
+    .filter((result) => !result.error && Number.isFinite(result.score))
+    .sort((left, right) => right.score - left.score || left.symbol.localeCompare(right.symbol))
+    .slice(0, limit)
+    .map((result, index) => ({ ...result, rank: index + 1 }));
+}
+
+export {
+  DEFAULT_CONCURRENCY,
+  MAX_SYMBOLS,
+  SUPPORTED_TIMEFRAMES,
+  normalizeSymbols,
+  rankResults,
+  scanSymbols,
+};

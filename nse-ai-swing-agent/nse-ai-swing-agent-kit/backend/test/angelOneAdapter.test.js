@@ -1,0 +1,89 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import {
+  createAngelOneAdapter,
+  normalizeDateRange,
+  parseHistoricalCandles,
+} from "../src/angelOneAdapter.js";
+
+const now = Date.UTC(2026, 0, 3, 12);
+const candles = [
+  ["2026-01-01T04:00:00Z", "100", "103", "99", "102", "1200"],
+  ["2026-01-02T04:00:00Z", "102", "104", "101", "103", "1400"],
+];
+const response = (data, status = 200) => new Response(JSON.stringify(data), { status });
+const instruments = { get: async (symbol) => ({
+  symbol,
+  token: "2885",
+  exchangeType: 1,
+}) };
+
+test("historical rows normalize to chronological OHLCV and reject missing market data", () => {
+  assert.deepEqual(parseHistoricalCandles({ status: true, data: candles }), [
+    { time: "2026-01-01T04:00:00.000Z", open: 100, high: 103, low: 99, close: 102, volume: 1200 },
+    { time: "2026-01-02T04:00:00.000Z", open: 102, high: 104, low: 101, close: 103, volume: 1400 },
+  ]);
+  assert.throws(() => parseHistoricalCandles({ data: [] }), /no historical market candles/);
+  assert.throws(() => parseHistoricalCandles({ data: [["not-a-date", 1, 2, 1, 2, 1]] }));
+  assert.throws(
+    () => parseHistoricalCandles({ data: [[...candles[0].slice(0, 5), null]] }),
+    /missing or invalid/,
+  );
+  assert.throws(
+    () => parseHistoricalCandles({ data: [candles[1], candles[0]] }),
+    /strictly chronological/,
+  );
+});
+
+test("date range validation maps official intervals and uses India Standard Time", () => {
+  assert.equal(normalizeDateRange("1m", {
+    from: "2026-01-01T00:00:00Z",
+    to: "2026-01-02T00:00:00Z",
+  }, now).interval, "ONE_MINUTE");
+  assert.equal(normalizeDateRange("15m", {
+    from: "2026-01-01T00:00:00Z",
+    to: "2026-01-02T00:00:00Z",
+  }, now).from, "2026-01-01 05:30");
+  assert.throws(() => normalizeDateRange("3m", {}, now), /one of 1m, 5m, 15m/);
+  assert.throws(() => normalizeDateRange("1m", {
+    from: "2025-11-01T00:00:00Z",
+    to: "2026-01-02T00:00:00Z",
+  }, now), /at most 30 calendar days/);
+});
+
+test("historical requests deduplicate concurrent calls, cache candles, and retry throttling", async () => {
+  let requests = 0;
+  let sleeps = 0;
+  const auth = {
+    config: { apiKey: "server-only", localIp: "127.0.0.1", publicIp: "127.0.0.1", macAddress: "00:00:00:00:00:00" },
+    ensureSession: async () => ({ jwtToken: "server-jwt" }),
+  };
+  const adapter = createAngelOneAdapter({
+    auth,
+    instruments,
+    now: () => now,
+    rateLimit: async () => {},
+    sleep: async () => { sleeps += 1; },
+    fetchImpl: async (_, options) => {
+      requests += 1;
+      const request = JSON.parse(options.body);
+      assert.equal(request.exchange, "NSE");
+      assert.equal(request.symboltoken, "2885");
+      assert.equal(request.interval, "ONE_DAY");
+      assert.equal(options.headers.Authorization, "Bearer server-jwt");
+      return requests === 1
+        ? response({ status: false, data: null }, 429)
+        : response({ status: true, data: candles });
+    },
+  });
+  const range = { from: "2026-01-01T00:00:00Z", to: "2026-01-02T00:00:00Z" };
+  const [first, duplicate] = await Promise.all([
+    adapter.getCandles("RELIANCE", "1day", range),
+    adapter.getCandles("RELIANCE", "1day", range),
+  ]);
+  assert.equal(requests, 2);
+  assert.equal(sleeps, 1);
+  assert.deepEqual(first, duplicate);
+  assert.deepEqual(await adapter.getCandles("RELIANCE", "1day", range), first);
+  assert.equal(requests, 2);
+});

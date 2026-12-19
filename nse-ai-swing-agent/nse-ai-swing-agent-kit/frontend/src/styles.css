@@ -84,6 +84,40 @@ small {
   max-width: 180px;
 }
 
+.connection-status {
+  display: grid;
+  gap: 4px;
+  max-width: 200px;
+  color: #b7c3d6;
+  font-size: 10px;
+  text-align: right;
+  overflow-wrap: anywhere;
+}
+
+.data-meta {
+  display: grid;
+  gap: 5px;
+  color: #aab8cc;
+  font-size: 11px;
+  overflow-wrap: anywhere;
+}
+
+.current-price {
+  color: #aab8cc;
+  font-size: 13px;
+}
+
+.current-price b {
+  color: #fff;
+  font-size: 17px;
+}
+
+.live-details {
+  color: #aab8cc;
+  font-size: 11px;
+  overflow-wrap: anywhere;
+}
+
 .hero {
   padding: 28px 5px 20px;
 }

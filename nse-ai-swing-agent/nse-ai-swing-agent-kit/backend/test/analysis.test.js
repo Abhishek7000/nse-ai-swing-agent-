@@ -61,6 +61,17 @@ test("analysis rejects invalid risk budgets", () => {
   assert.throws(() => analyzeCandles(candles, { riskPercent: 101 }), /Risk percent must be/);
 });
 
+test("position sizing includes configurable costs and the score is not a profit probability", () => {
+  const candles = trendCandles("up");
+  const noCosts = analyzeCandles(candles, { transactionCostPercent: 0, slippagePercent: 0 });
+  const withCosts = analyzeCandles(candles, { transactionCostPercent: 0.2, slippagePercent: 0.1 });
+  assert.ok(withCosts.position.quantity <= noCosts.position.quantity);
+  assert.ok(withCosts.position.estimatedCosts > 0);
+  assert.ok(withCosts.position.riskPerShare > Math.abs(withCosts.entry - withCosts.stopLoss));
+  assert.ok(withCosts.score >= 0 && withCosts.score <= 100);
+  assert.equal(withCosts.confidence, Math.abs(withCosts.score - 50) * 2);
+});
+
 test("analysis suppresses short targets that would be non-positive", () => {
   const candles = Array.from({ length: 240 }, (_, index) => {
     const close = 30 - index * 0.1;

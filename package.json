@@ -1,0 +1,9 @@
+{
+  "name": "nse-ai-swing-agent",
+  "version": "1.0.0",
+  "private": true,
+  "scripts": {
+    "test": "npm --prefix nse-ai-swing-agent/nse-ai-swing-agent-kit/backend test",
+    "build": "npm --prefix nse-ai-swing-agent/nse-ai-swing-agent-kit/frontend run build"
+  }
+}

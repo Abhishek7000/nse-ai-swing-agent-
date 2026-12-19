@@ -16,9 +16,19 @@ function analyzeCandles(candles, {
   capital = 50000,
   riskPercent = 0.5,
   timeframe = "1day",
+  transactionCostPercent = 0.05,
+  slippagePercent = 0.05,
 } = {}) {
   validateCandles(candles);
   validateRiskInputs(capital, riskPercent);
+  for (const [name, value] of [
+    ["Transaction cost percent", transactionCostPercent],
+    ["Slippage percent", slippagePercent],
+  ]) {
+    if (!isFiniteNumber(value) || value < 0 || value > 5) {
+      throw new TypeError(`${name} must be between 0 and 5.`);
+    }
+  }
   if (typeof timeframe !== "string" || !/^[a-zA-Z0-9_-]{1,20}$/.test(timeframe)) {
     throw new TypeError("Timeframe must be a non-empty identifier of at most 20 characters.");
   }
@@ -209,6 +219,8 @@ function analyzeCandles(candles, {
   let riskReward = null;
   let riskRewardTargets = null;
   let quantity = 0;
+  let riskPerShare = null;
+  let estimatedCostPerShare = null;
   let planNote = null;
 
   const validPriceRange = trend === "bullish"
@@ -219,16 +231,17 @@ function analyzeCandles(candles, {
     stopLoss = isBullish ? entry - 1.5 * atrValue : entry + 1.5 * atrValue;
     target1 = isBullish ? entry + 2 * atrValue : entry - 2 * atrValue;
     target2 = isBullish ? entry + 3 * atrValue : entry - 3 * atrValue;
-    const riskPerShare = Math.abs(entry - stopLoss);
-    riskRewardTargets = {
-      target1: Math.abs(target1 - entry) / riskPerShare,
-      target2: Math.abs(target2 - entry) / riskPerShare,
-    };
+    const levelRiskPerShare = Math.abs(entry - stopLoss);
+    estimatedCostPerShare = entry * (transactionCostPercent + slippagePercent) / 100;
+    riskPerShare = levelRiskPerShare + estimatedCostPerShare;
+    const netTarget1 = Math.max(0, Math.abs(target1 - entry) - estimatedCostPerShare);
+    const netTarget2 = Math.max(0, Math.abs(target2 - entry) - estimatedCostPerShare);
+    riskRewardTargets = { target1: netTarget1 / riskPerShare, target2: netTarget2 / riskPerShare };
     riskReward = riskRewardTargets.target2;
     const riskAmount = capital * riskPercent / 100;
     quantity = Math.max(0, Math.min(
       Math.floor(riskAmount / riskPerShare),
-      Math.floor(capital / entry),
+      Math.floor(capital / (entry * (1 + (transactionCostPercent + slippagePercent) / 100))),
     ));
   } else if (!unavailable(atrValue) && trend !== "neutral" && !validPriceRange) {
     planNote = "ATR-based levels would produce a non-positive price, so no trade levels or quantity are shown.";
@@ -259,6 +272,10 @@ function analyzeCandles(candles, {
       riskAmount,
       quantity,
       maxExposure: quantity * entry,
+      transactionCostPercent,
+      slippagePercent,
+      estimatedCosts: quantity * entry * (transactionCostPercent + slippagePercent) / 100,
+      riskPerShare,
     },
     indicators,
     readings,

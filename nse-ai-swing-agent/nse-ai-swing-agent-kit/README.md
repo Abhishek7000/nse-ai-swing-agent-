@@ -1,112 +1,115 @@
 # NSE AI Swing Trading Agent — Mobile Web Kit
 
-A mobile-first, **manual-execution** research dashboard for NSE cash-equity swing trading.
-It calculates technical indicators from OHLCV candles and produces transparent rule-based
-research scores. It does not place orders and does not promise profitable signals.
+A mobile-first, manual-execution research dashboard for NSE cash equities. The Phase 2
+indicator engine is integrated with Angel One SmartAPI authentication and market data.
+Scores and levels are research estimates, not trade recommendations or promises.
 
-## Included indicators
+## Technical analysis
 
-- VWAP (session VWAP; requires intraday candles and volume)
-- RSI(14)
-- MACD(12, 26, 9): MACD line, signal line, histogram
-- SMA: 20, 50, 100, 200
-- EMA: 9, 21, 50, 200
-- ATR(14)
-- Bollinger Bands(20, 2)
-- ADX(14), +DI, -DI
-- Supertrend(10, 3)
-- Stochastic(14, 3)
-- Volume SMA(20)
-- Daily pivot, R1/R2, S1/S2
-
-The scanner uses a transparent weighted confluence score, trend filters, ATR-based
-stop/target estimates and position sizing. These are research estimates, not trade orders.
-The analysis response includes a bullish, bearish or neutral trend, a 0–100 confidence
-score, indicator-by-indicator explanations, an entry estimate, two targets and risk/reward
-estimates. Stop/target levels use 1.5× ATR risk and 2×/3× ATR reward distances; levels
-and position sizing are omitted when the trend or ATR is unavailable.
+The engine preserves VWAP, RSI(14), MACD(12,26,9), EMA(9/21/50/200), SMA(20/50/100/200),
+ATR(14), Bollinger Bands, ADX and directional indicators, Supertrend, Stochastic,
+Volume SMA(20), and previous-session pivot levels. Results include bullish/bearish/
+neutral trend, a rule-based 0–100 confluence score, indicator explanations, entry,
+stop, two targets, estimated risk/reward, and position sizing. The score is not a
+probability of profit.
 
 Calculations require finite, positive OHLC prices, non-negative volume, valid timestamps
-and strictly chronological candles. Candles with missing or inconsistent data are rejected;
-values are `null` during each indicator's warm-up rather than filled with fabricated values.
-VWAP resets at each NSE session (Asia/Kolkata); daily candles are not treated as an
-intraday VWAP trend signal. Pivot levels are calculated from the previous completed
-session, aggregating that session's candles when intraday data is supplied.
+and strictly chronological candles. Invalid or missing candles are rejected, and
+indicator warm-up values remain `null`. VWAP resets at each NSE session (Asia/Kolkata);
+daily candles are not treated as an intraday VWAP signal. Pivots use the previous
+completed session.
 
-## Project structure
+## Run locally
 
-```text
-backend/
-  src/
-    server.js
-    indicators.js
-    analysis.js
-    marketData.js
-  test/indicators.test.js
-frontend/
-  index.html
-  src/main.jsx
-  src/App.jsx
-  src/styles.css
-```
-
-## Run locally (or in a cloud development workspace)
-
-Requirements: Node.js 20+ and npm.
+Requirements: Node.js 20.10+ and npm.
 
 1. `cd backend && npm install`
-2. Copy `.env.example` to `.env` and configure it.
-3. `npm run dev`
-4. In another terminal: `cd frontend && npm install`
-5. `npm run dev -- --host 0.0.0.0`
+2. Copy `backend/.env.example` to `backend/.env` and set server-side credentials.
+3. `cd backend && npm run dev`
+4. In another terminal, `cd frontend && npm install`
+5. `cd frontend && npm run dev -- --host 0.0.0.0`
 
-The frontend uses `VITE_API_URL`; default is `http://localhost:5000`.
+The frontend uses `VITE_API_URL`; the default is `http://localhost:5000`.
 
-## Market data is intentionally not faked
+## Angel One SmartAPI configuration
 
-The API starts in `unconfigured` mode and returns HTTP 503 for live scans until a
-real authorised market-data adapter is implemented and registered. Setting
-`MARKET_DATA_PROVIDER` alone does not enable scanning. The scanner accepts up to 100
-unique symbols and uses bounded concurrency; it returns HTTP 503 while no adapter is
-available. Do not put broker passwords, API keys, JWTs,
-TOTP seeds or SmartAPI tokens in the frontend or GitHub. Keep credentials in backend
-environment secrets only.
+The backend includes SmartAPI login, token refresh/logout, historical NSE candles
+(1-minute, 5-minute, 15-minute and daily), a daily-cached official instrument master,
+and Angel One's market-data WebSocket. Data remains unavailable until credentials are
+configured and the protected login endpoint succeeds. No API credentials, JWT, refresh
+token, or feed token are sent to React.
 
-`backend/src/marketData.js` defines the provider contract. Implement an authorised
-Angel One SmartAPI adapter (or another licensed NSE data provider) there. Confirm the
-provider's current terms, instrument-token mapping, rate limits and historical candle
-availability before enabling live scans. Do not scrape NSE pages or bypass provider access.
+Copy `backend/.env.example` to `backend/.env` and set:
 
-## Deploy
+- `ANGEL_ONE_API_KEY`, `ANGEL_ONE_CLIENT_CODE`, `ANGEL_ONE_PIN`,
+  `ANGEL_ONE_TOTP_SECRET`
+- `AUTH_ENDPOINT_SECRET` to a random secret at least 24 characters long
+- `ANGEL_ONE_LOCAL_IP`, `ANGEL_ONE_PUBLIC_IP`, and `ANGEL_ONE_MAC_ADDRESS` to values
+  accepted for your SmartAPI application
 
-- Frontend: deploy `frontend` as a Vite static site (e.g. Vercel). Build command:
-  `npm run build`; output directory: `dist`.
-- Backend: deploy `backend` as a Node web service (e.g. Render). Build command:
-  `npm install`; start command: `npm start`.
-- Set backend `FRONTEND_ORIGIN` to the deployed frontend origin.
-- Set frontend `VITE_API_URL` to the backend URL, then redeploy.
-- Add secrets only in the hosting provider's environment-variable settings.
+Keep `.env` out of source control and use deployment-provider secrets in production.
+Start the backend, then authenticate from a trusted operator shell (never embed the
+protection secret in the frontend):
 
-Free hosting plans can sleep, throttle requests or change their terms. Live market data
-may require a paid licensed subscription. Check current provider pricing before use.
+```sh
+curl -X POST http://localhost:5000/api/auth/login \
+  -H 'x-auth-protection-key: YOUR_AUTH_ENDPOINT_SECRET'
+```
 
-## Risk controls
+`POST /api/auth/logout` uses the same protection header. The JWT, refresh token and
+feed token exist only in backend memory; process restart clears the session. Session
+expiry and refresh are checked server-side.
 
-- Default risk budget is 0.5% of configured capital per idea (editable).
-- Position quantity is based on capital risk / (entry - stop), capped by available capital.
-- The app is a decision-support tool; verify price, liquidity, spreads, corporate actions
-  and market conditions yourself. No automatic order placement.
-- Never use borrowed money for trading. Paper-test and forward-test before risking capital.
+Historical requests are bounded to 30 calendar days for 1-minute candles, 100 days
+for 5-minute, 200 days for 15-minute, and 2000 days for daily candles. Historical calls
+are paced at a conservative maximum of 3 requests/second, 180/minute and 5000/hour,
+with in-flight request deduplication, short-lived candle caching and bounded retries.
+Verify the current API entitlements and limits on your Angel One account.
+
+With no symbol list, a scan uses up to 100 verified NSE equity symbols from the official
+instrument master and ranks up to five successful analyses. The live WebSocket follows
+those candidates. Provider ticks may include LTP, OHLC and volume depending on packet
+mode; the application does not infer a complete OHLCV candle from an LTP-only update.
+The browser receives sanitized server-sent events, never broker authentication data.
+
+No sample market data is substituted when the provider is unavailable. Angel One API
+access and historical availability depend on account entitlements; mocked tests do not
+verify real authentication or live data retrieval.
+
+## Risk controls and execution
+
+- Default capital is ₹50,000; default risk budget is 0.5% per idea.
+- Position quantity uses stop distance plus configurable transaction-cost and slippage
+  estimates and is capped by available capital.
+- No order placement, modification, cancellation, automatic execution, or borrowed
+  capital assumptions are implemented.
+- Independently verify price, liquidity, spreads, corporate actions and market
+  conditions. Paper-test before making manual decisions.
 
 ## API
 
-- `GET /api/health`
-- `GET /api/config`
-- `POST /api/analyze` with `{timeframe, candles, capital, riskPercent}`
-- `POST /api/scan` with `{symbols, timeframe, capital, riskPercent}` (requires provider)
+- `GET /api/health`, `GET /api/config`
+- `GET /api/market/candles?symbol=RELIANCE&timeframe=1day&from=...&to=...`
+- `GET /api/market-stream` for sanitized status and live ticks
+- `POST /api/auth/login` and `POST /api/auth/logout` (require
+  `x-auth-protection-key`)
+- `POST /api/analyze` with `{timeframe, candles, capital, riskPercent,
+  transactionCostPercent, slippagePercent}`
+- `POST /api/scan` with `{symbols?, timeframe, capital, riskPercent}`; requires an
+  authenticated provider session
 
-Candle schema: `{time, open, high, low, close, volume}`. Supply valid chronological
-candles, oldest first; timestamps are interpreted in the NSE session timezone when
-grouping intraday data. Indicator warm-ups are independent (200 candles are required
-for SMA 200). Run the backend's automated indicator, analysis and scanner tests with
-`cd backend && npm test`.
+Candle schema: `{time, open, high, low, close, volume}`. Supply oldest-first
+chronological candles. Indicator warm-ups are independent; SMA 200 requires at least
+200 candles.
+
+Run backend tests with `cd backend && npm test`; build the React dashboard with
+`cd frontend && npm run build`. The backend tests mock Angel One responses and do not
+claim live provider connectivity.
+
+## Deployment
+
+- Deploy `frontend` as a Vite static site (`npm run build`, output `dist`).
+- Deploy `backend` as a Node service (`npm install`, start `npm start`).
+- Set backend `FRONTEND_ORIGIN` and frontend `VITE_API_URL`.
+- Add broker credentials only to the backend host's secret environment settings.
+- Check current Angel One pricing, data entitlements and terms before use.
