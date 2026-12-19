@@ -1,32 +1,270 @@
-import {calculateIndicators,validateCandles} from "./indicators.js";
-const n=(x)=>Number.isFinite(x)?x:null;
-export function analyzeCandles(candles,{capital=50000,riskPercent=0.5}={}){
- validateCandles(candles);
- const x=calculateIndicators(candles),p=x.price;
- let score=50; const reasons=[];
- const add=(ok,points,yes,no)=>{score+=ok?points:-points;reasons.push(ok?yes:no);};
- add(x.ema[9]!==null&&x.ema[21]!==null&&x.ema[9]>x.ema[21],8,"EMA 9 above EMA 21","EMA 9 not above EMA 21");
- add(x.sma[20]!==null&&p>x.sma[20],5,"Price above SMA 20","Price below SMA 20");
- add(x.sma[50]!==null&&p>x.sma[50],5,"Price above SMA 50","Price below SMA 50");
- add(x.sma[200]!==null&&p>x.sma[200],6,"Price above SMA 200","Price below SMA 200");
- add(x.vwap!==null&&p>x.vwap,6,"Price above session VWAP","Price below session VWAP");
- add(x.rsi14!==null&&x.rsi14>=50&&x.rsi14<=70,6,"RSI bullish zone (50–70)","RSI outside bullish zone");
- add(x.macd.histogram!==null&&x.macd.histogram>0,8,"MACD histogram positive","MACD histogram not positive");
- add(x.adx14!==null&&x.adx14>=20&&x.plusDI>x.minusDI,7,"ADX trend strength with +DI leading","ADX/+DI trend confirmation absent");
- add(x.supertrend.direction===1,7,"Supertrend bullish","Supertrend bearish");
- add(x.volumeSma20!==null&&x.volume>x.volumeSma20,4,"Volume above 20-period average","Volume not above average");
- score=Math.max(0,Math.min(100,score));
- const atr=x.atr14;
- const entry=p;
- const stop=atr?Math.max(0,p-1.5*atr):null;
- const target=atr?p+3*atr:null;
- const riskPerShare=stop===null?null:entry-stop;
- const riskAmount=capital*(riskPercent/100);
- const byRisk=riskPerShare>0?Math.floor(riskAmount/riskPerShare):0;
- const byCapital=Math.floor(capital/entry);
- const quantity=Math.max(0,Math.min(byRisk,byCapital));
- const stance=score>=75?"Strong bullish setup":score>=60?"Bullish bias":score<=35?"Bearish / avoid long": "Neutral / wait";
- return {score,stance,price:entry,entry,stopLoss:stop,target,riskReward:stop&&target?(target-entry)/(entry-stop):null,
-  position:{capital,riskPercent,riskAmount,quantity,maxExposure:quantity*entry},
-  indicators:x,reasons,disclaimer:"Rule-based research only. Verify live quotes, liquidity, spreads and levels; not investment advice."};
+import { calculateIndicators, validateCandles } from "./indicators.js";
+
+const isFiniteNumber = (value) => typeof value === "number" && Number.isFinite(value);
+const unavailable = (value) => value === null || value === undefined;
+
+function validateRiskInputs(capital, riskPercent) {
+  if (!isFiniteNumber(capital) || capital <= 0) {
+    throw new TypeError("Capital must be a positive finite number.");
+  }
+  if (!isFiniteNumber(riskPercent) || riskPercent <= 0 || riskPercent > 100) {
+    throw new TypeError("Risk percent must be greater than 0 and no more than 100.");
+  }
 }
+
+function analyzeCandles(candles, {
+  capital = 50000,
+  riskPercent = 0.5,
+  timeframe = "1day",
+} = {}) {
+  validateCandles(candles);
+  validateRiskInputs(capital, riskPercent);
+  if (typeof timeframe !== "string" || !/^[a-zA-Z0-9_-]{1,20}$/.test(timeframe)) {
+    throw new TypeError("Timeframe must be a non-empty identifier of at most 20 characters.");
+  }
+  const indicators = calculateIndicators(candles);
+  const price = indicators.price;
+  const readings = [];
+  let positiveWeight = 0;
+  let negativeWeight = 0;
+  let totalWeight = 0;
+
+  const addReading = (name, value, weight, bias, explanation) => {
+    readings.push({ name, value, bias, explanation });
+    totalWeight += weight;
+    if (bias !== "unavailable") {
+      if (bias === "bullish") positiveWeight += weight;
+      if (bias === "bearish") negativeWeight += weight;
+    }
+  };
+  const compare = (name, value, reference, weight, above, below, unavailableReason) => {
+    if (unavailable(value) || unavailable(reference)) {
+      addReading(name, value, weight, "unavailable", unavailableReason);
+    } else if (value > reference) {
+      addReading(name, value, weight, "bullish", above);
+    } else if (value < reference) {
+      addReading(name, value, weight, "bearish", below);
+    } else {
+      addReading(name, value, weight, "neutral", `${name} is at its reference level.`);
+    }
+  };
+
+  compare(
+    "EMA 9 / 21",
+    indicators.ema[9],
+    indicators.ema[21],
+    8,
+    "EMA 9 is above EMA 21.",
+    "EMA 9 is below EMA 21.",
+    "EMA 9/21 requires at least 21 candles.",
+  );
+  for (const [period, weight] of [[20, 5], [50, 5], [100, 4], [200, 6]]) {
+    compare(
+      `Price / SMA ${period}`,
+      price,
+      indicators.sma[period],
+      weight,
+      `Price is above SMA ${period}.`,
+      `Price is below SMA ${period}.`,
+      `SMA ${period} is unavailable until ${period} candles are supplied.`,
+    );
+  }
+
+  const isIntraday = !/^(1d|1day|day|daily)$/i.test(timeframe);
+  if (isIntraday) {
+    compare(
+      "Price / session VWAP",
+      price,
+      indicators.vwap,
+      6,
+      "Price is above the current-session VWAP.",
+      "Price is below the current-session VWAP.",
+      "Session VWAP is unavailable without positive volume in the current session.",
+    );
+  } else {
+    addReading(
+      "Session VWAP",
+      indicators.vwap,
+      6,
+      "unavailable",
+      "VWAP is an intraday measure and is not used as a daily-candle trend vote.",
+    );
+  }
+
+  const rsiValue = indicators.rsi14;
+  if (unavailable(rsiValue)) {
+    addReading("RSI 14", rsiValue, 6, "unavailable", "RSI 14 requires 15 closing prices.");
+  } else if (rsiValue >= 50 && rsiValue <= 70) {
+    addReading("RSI 14", rsiValue, 6, "bullish", "RSI is in the 50-70 bullish momentum zone.");
+  } else if (rsiValue < 45 || rsiValue > 75) {
+    addReading("RSI 14", rsiValue, 6, "bearish", "RSI indicates weak or overextended momentum.");
+  } else {
+    addReading("RSI 14", rsiValue, 6, "neutral", "RSI momentum is neither a clear bullish nor bearish vote.");
+  }
+
+  const macdHistogram = indicators.macd.histogram;
+  if (unavailable(macdHistogram)) {
+    addReading("MACD 12/26/9", indicators.macd, 8, "unavailable", "MACD signal requires 34 closing prices.");
+  } else if (macdHistogram > 0) {
+    addReading("MACD 12/26/9", indicators.macd, 8, "bullish", "MACD histogram is positive.");
+  } else if (macdHistogram < 0) {
+    addReading("MACD 12/26/9", indicators.macd, 8, "bearish", "MACD histogram is negative.");
+  } else {
+    addReading("MACD 12/26/9", indicators.macd, 8, "neutral", "MACD line and signal are equal.");
+  }
+
+  if (unavailable(indicators.adx14) || unavailable(indicators.plusDI) || unavailable(indicators.minusDI)) {
+    addReading("ADX / DI", null, 7, "unavailable", "ADX and directional indicators need at least 27 candles.");
+  } else if (indicators.adx14 < 20) {
+    addReading("ADX / DI", indicators, 7, "neutral", "ADX is below 20; directional trend strength is weak.");
+  } else if (indicators.plusDI > indicators.minusDI) {
+    addReading("ADX / DI", indicators, 7, "bullish", "ADX confirms a trend with +DI above -DI.");
+  } else if (indicators.minusDI > indicators.plusDI) {
+    addReading("ADX / DI", indicators, 7, "bearish", "ADX confirms a trend with -DI above +DI.");
+  } else {
+    addReading("ADX / DI", indicators, 7, "neutral", "ADX is equal across positive and negative direction.");
+  }
+
+  if (unavailable(indicators.supertrend.direction)) {
+    addReading("Supertrend", null, 7, "unavailable", "Supertrend requires at least 10 candles.");
+  } else {
+    const bullish = indicators.supertrend.direction === 1;
+    addReading(
+      "Supertrend",
+      indicators.supertrend,
+      7,
+      bullish ? "bullish" : "bearish",
+      `Supertrend is ${bullish ? "bullish" : "bearish"}.`,
+    );
+  }
+
+  if (unavailable(indicators.bollinger.middle)) {
+    addReading("Bollinger Bands", indicators.bollinger, 3, "unavailable", "Bollinger Bands require 20 closing prices.");
+  } else {
+    compare(
+      "Price / Bollinger middle",
+      price,
+      indicators.bollinger.middle,
+      3,
+      "Price is above the Bollinger middle band.",
+      "Price is below the Bollinger middle band.",
+      "Bollinger middle band is unavailable.",
+    );
+  }
+
+  if (unavailable(indicators.stochastic.k) || unavailable(indicators.stochastic.d)) {
+    addReading("Stochastic 14/3", indicators.stochastic, 3, "unavailable", "Stochastic 14/3 needs 16 candles.");
+  } else if (indicators.stochastic.k > indicators.stochastic.d && indicators.stochastic.k < 80) {
+    addReading("Stochastic 14/3", indicators.stochastic, 3, "bullish", "%K is above %D without being overbought.");
+  } else if (indicators.stochastic.k < indicators.stochastic.d && indicators.stochastic.k > 20) {
+    addReading("Stochastic 14/3", indicators.stochastic, 3, "bearish", "%K is below %D without being oversold.");
+  } else {
+    addReading("Stochastic 14/3", indicators.stochastic, 3, "neutral", "Stochastic is neutral or in an extreme zone.");
+  }
+
+  if (unavailable(indicators.volumeSma20)) {
+    addReading("Volume SMA 20", indicators.volume, 2, "unavailable", "Volume SMA 20 requires 20 candles.");
+  } else if (indicators.volume > indicators.volumeSma20) {
+    addReading(
+      "Volume SMA 20",
+      { volume: indicators.volume, average: indicators.volumeSma20 },
+      2,
+      "neutral",
+      "Volume is above its 20-candle average; this confirms activity, not direction.",
+    );
+  } else {
+    addReading(
+      "Volume SMA 20",
+      { volume: indicators.volume, average: indicators.volumeSma20 },
+      2,
+      "neutral",
+      "Volume is at or below its 20-candle average.",
+    );
+  }
+
+  if (unavailable(indicators.pivots)) {
+    addReading("Previous-session pivots", null, 3, "unavailable", "Pivot levels require a completed previous session.");
+  } else {
+    compare(
+      "Price / pivot",
+      price,
+      indicators.pivots.pivot,
+      3,
+      "Price is above the previous-session pivot.",
+      "Price is below the previous-session pivot.",
+      "Previous-session pivot is unavailable.",
+    );
+  }
+
+  const score = totalWeight === 0
+    ? 50
+    : Math.round(50 + 50 * (positiveWeight - negativeWeight) / totalWeight);
+  const trend = score >= 60 ? "bullish" : score <= 40 ? "bearish" : "neutral";
+  const confidence = Math.round(Math.abs(score - 50) * 2);
+  const entry = price;
+  const atrValue = indicators.atr14;
+  let stopLoss = null;
+  let target1 = null;
+  let target2 = null;
+  let riskReward = null;
+  let riskRewardTargets = null;
+  let quantity = 0;
+  let planNote = null;
+
+  const validPriceRange = trend === "bullish"
+    ? entry > 1.5 * atrValue
+    : entry > 3 * atrValue;
+  if (!unavailable(atrValue) && atrValue > 0 && trend !== "neutral" && validPriceRange) {
+    const isBullish = trend === "bullish";
+    stopLoss = isBullish ? entry - 1.5 * atrValue : entry + 1.5 * atrValue;
+    target1 = isBullish ? entry + 2 * atrValue : entry - 2 * atrValue;
+    target2 = isBullish ? entry + 3 * atrValue : entry - 3 * atrValue;
+    const riskPerShare = Math.abs(entry - stopLoss);
+    riskRewardTargets = {
+      target1: Math.abs(target1 - entry) / riskPerShare,
+      target2: Math.abs(target2 - entry) / riskPerShare,
+    };
+    riskReward = riskRewardTargets.target2;
+    const riskAmount = capital * riskPercent / 100;
+    quantity = Math.max(0, Math.min(
+      Math.floor(riskAmount / riskPerShare),
+      Math.floor(capital / entry),
+    ));
+  } else if (!unavailable(atrValue) && trend !== "neutral" && !validPriceRange) {
+    planNote = "ATR-based levels would produce a non-positive price, so no trade levels or quantity are shown.";
+  }
+
+  const riskAmount = capital * riskPercent / 100;
+  return {
+    trend,
+    stance: trend === "bullish"
+      ? "Bullish bias"
+      : trend === "bearish"
+        ? "Bearish / avoid long"
+        : "Neutral / wait",
+    confidence,
+    score,
+    price,
+    entry,
+    stopLoss,
+    target1,
+    target2,
+    target: target2,
+    riskReward,
+    riskRewardTargets,
+    planNote,
+    position: {
+      capital,
+      riskPercent,
+      riskAmount,
+      quantity,
+      maxExposure: quantity * entry,
+    },
+    indicators,
+    readings,
+    reasons: readings.map((reading) => reading.explanation),
+    disclaimer: "Research estimates based only on supplied candles; verify data and levels. Manual execution only, not investment advice.",
+  };
+}
+
+export { analyzeCandles, validateRiskInputs };

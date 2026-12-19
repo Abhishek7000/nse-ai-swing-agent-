@@ -1,7 +1,30 @@
-// Live data adapter contract. Deliberately refuses to fabricate candles.
-// Implement this with an authorised provider's current API and instrument-token map.
-export async function getCandles(symbol,timeframe){
- const provider=process.env.MARKET_DATA_PROVIDER||"unconfigured";
- if(provider==="unconfigured") throw Object.assign(new Error("Market-data provider is not configured. No demo or fabricated candles are used."),{status:503});
- throw Object.assign(new Error(`Provider '${provider}' has no adapter implemented yet. Add an authorised adapter before scanning.`),{status:503});
+// Register only adapters authorised to provide NSE data. No adapter is bundled.
+const adapters = Object.freeze({});
+
+function getConfiguredProvider() {
+  const providerName = process.env.MARKET_DATA_PROVIDER?.trim();
+  if (!providerName || providerName === "unconfigured") return null;
+  const adapter = adapters[providerName];
+  return adapter ? { name: providerName, adapter } : null;
 }
+
+function getMarketDataStatus() {
+  const configured = getConfiguredProvider();
+  return {
+    configured: Boolean(configured),
+    provider: configured?.name || "unconfigured",
+  };
+}
+
+async function getCandles(symbol, timeframe) {
+  const configured = getConfiguredProvider();
+  if (!configured) {
+    throw Object.assign(
+      new Error("No authorised market-data adapter is configured. Live scanning is disabled."),
+      { status: 503 },
+    );
+  }
+  return configured.adapter.getCandles(symbol, timeframe);
+}
+
+export { getCandles, getMarketDataStatus };

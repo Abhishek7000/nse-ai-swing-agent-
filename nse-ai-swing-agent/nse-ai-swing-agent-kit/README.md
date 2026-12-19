@@ -21,6 +21,17 @@ research scores. It does not place orders and does not promise profitable signal
 
 The scanner uses a transparent weighted confluence score, trend filters, ATR-based
 stop/target estimates and position sizing. These are research estimates, not trade orders.
+The analysis response includes a bullish, bearish or neutral trend, a 0–100 confidence
+score, indicator-by-indicator explanations, an entry estimate, two targets and risk/reward
+estimates. Stop/target levels use 1.5× ATR risk and 2×/3× ATR reward distances; levels
+and position sizing are omitted when the trend or ATR is unavailable.
+
+Calculations require finite, positive OHLC prices, non-negative volume, valid timestamps
+and strictly chronological candles. Candles with missing or inconsistent data are rejected;
+values are `null` during each indicator's warm-up rather than filled with fabricated values.
+VWAP resets at each NSE session (Asia/Kolkata); daily candles are not treated as an
+intraday VWAP trend signal. Pivot levels are calculated from the previous completed
+session, aggregating that session's candles when intraday data is supplied.
 
 ## Project structure
 
@@ -54,7 +65,10 @@ The frontend uses `VITE_API_URL`; default is `http://localhost:5000`.
 ## Market data is intentionally not faked
 
 The API starts in `unconfigured` mode and returns HTTP 503 for live scans until a
-real market-data adapter is configured. Do not put broker passwords, API keys, JWTs,
+real authorised market-data adapter is implemented and registered. Setting
+`MARKET_DATA_PROVIDER` alone does not enable scanning. The scanner accepts up to 100
+unique symbols and uses bounded concurrency; it returns HTTP 503 while no adapter is
+available. Do not put broker passwords, API keys, JWTs,
 TOTP seeds or SmartAPI tokens in the frontend or GitHub. Keep credentials in backend
 environment secrets only.
 
@@ -88,8 +102,11 @@ may require a paid licensed subscription. Check current provider pricing before 
 
 - `GET /api/health`
 - `GET /api/config`
-- `POST /api/analyze` with `{symbol, timeframe, candles, capital, riskPercent}`
+- `POST /api/analyze` with `{timeframe, candles, capital, riskPercent}`
 - `POST /api/scan` with `{symbols, timeframe, capital, riskPercent}` (requires provider)
 
-Candle schema: `{time, open, high, low, close, volume}`. Supply chronological candles,
-oldest first. At least 200 candles are recommended for long moving averages.
+Candle schema: `{time, open, high, low, close, volume}`. Supply valid chronological
+candles, oldest first; timestamps are interpreted in the NSE session timezone when
+grouping intraday data. Indicator warm-ups are independent (200 candles are required
+for SMA 200). Run the backend's automated indicator, analysis and scanner tests with
+`cd backend && npm test`.
