@@ -1,0 +1,10 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import {sma,ema,rsi,macd,vwap,calculateIndicators,validateCandles} from "../src/indicators.js";
+test("SMA returns expected rolling mean",()=>assert.equal(sma([1,2,3,4],3)[3],3));
+test("EMA is seeded by first period SMA",()=>assert.equal(ema([1,2,3,4],3)[2],2));
+test("RSI rises to 100 for uninterrupted gains",()=>assert.equal(rsi([1,2,3,4,5],2)[4],100));
+test("MACD exposes line, signal and histogram",()=>{const m=macd(Array.from({length:50},(_,i)=>i+1));assert.equal(m.line.length,50);assert.ok(m.histogram.at(-1)!==null);});
+test("VWAP uses typical price and volume",()=>{const v=vwap([{high:12,low:8,close:10,volume:2}]);assert.equal(v[0],10);});
+test("validates OHLCV candle count",()=>{assert.throws(()=>validateCandles([]),/At least 35/);});
+test("indicator bundle contains requested core indicators",()=>{const c=Array.from({length:220},(_,i)=>({time:i,open:100+i,high:102+i,low:99+i,close:101+i,volume:1000+i}));const x=calculateIndicators(c);assert.ok(x.ema[9]!==null);assert.ok(x.macd.histogram!==null);assert.ok(x.rsi14!==null);});
