@@ -7,21 +7,419 @@ const names = [
   "Supertrend", "Stochastic", "Volume SMA 20", "Pivot levels",
 ];
 const tabs = [
-  "Equity Breakouts", "Intraday", "Swing", "Index Options",
-  "Options Hedging", "MCX Commodities", "News", "Watchlist",
+  "Equity Breakouts", "Intraday", "Swing", "F&O Intelligence",
+  "MCX Commodities", "News", "Watchlist",
 ];
 const unavailable = {
-  "Index Options": "F&O, option-chain data, options Greeks and account access have not been verified or integrated.",
-  "Options Hedging": "Paper strategy analysis is not implemented; no option legs or payoff data are available.",
   "MCX Commodities": "MCX account access and commodity data have not been verified or integrated.",
   News: "No authorised news or fundamentals provider is configured.",
   Watchlist: "A persistent watchlist is not implemented.",
 };
+const optionSections = [
+  "Index Options", "Stock Options", "Option Chain", "Greeks", "ATM Finder",
+  "Option Buying Scanner", "Directional Strategies", "Non-Directional Hedging",
+  "Strategy Payoff Analysis",
+];
+const directionalStrategies = [
+  ["long-call", "Long Call"], ["bull-call-spread", "Bull Call Spread"],
+  ["long-put", "Long Put"], ["bear-put-spread", "Bear Put Spread"],
+];
+const hedgingStrategies = [
+  ["long-straddle", "Long Straddle"], ["long-strangle", "Long Strangle"],
+  ["iron-condor", "Iron Condor"], ["iron-butterfly", "Iron Butterfly"],
+];
 
 function val(value) {
   return value === null || value === undefined || !Number.isFinite(value)
     ? "—"
     : Number(value).toFixed(2);
+}
+
+function OptionContractCard({ contract, tick }) {
+  const tickTimestamp = tick?.time ? Date.parse(tick.time) : Number.NaN;
+  const tickAge = Date.now() - tickTimestamp;
+  const liveTick = Number.isFinite(tickTimestamp) && tickAge >= 0 && tickAge <= 5 * 60_000;
+  return (
+    <article className="option-card">
+      <div className="section-head">
+        <b>{contract.symbol}</b>
+        <span className="tag">{contract.optionType} · {contract.moneyness || "—"}</span>
+      </div>
+      <span>Strike ₹{val(contract.strike)} · Lot {contract.lotSize} · {contract.expiry}</span>
+      <span>LTP ₹{val(liveTick ? tick.price : contract.ltp)} {liveTick ? `· WebSocket tick ${new Date(tickTimestamp).toLocaleTimeString()}` : ""}</span>
+      <span>Bid ₹{val(contract.bid)} · Ask ₹{val(contract.ask)} · Spread {val(contract.spreadPercent)}%</span>
+      <span>Volume {val(contract.volume)} · OI {val(contract.openInterest)} · ΔOI {val(contract.changeInOpenInterest)}</span>
+      <span>Data: {contract.timestamp ? new Date(contract.timestamp).toLocaleString() : "timestamp unavailable"} · {contract.dataStatus}</span>
+      <span>
+        Delta {val(contract.greeks?.delta)} · Gamma {val(contract.greeks?.gamma)}
+        · Theta/day {val(contract.greeks?.thetaPerDay)} · Vega/IV point {val(contract.greeks?.vegaPerIvPoint)}
+        · IV {val(contract.greeks?.ivPercent)}%
+      </span>
+      <small>{contract.greeks?.source || contract.greeks?.warning || "Greeks unavailable"}</small>
+      {contract.confidenceScore !== undefined && (
+        <>
+          <strong>Heuristic score {contract.confidenceScore}/100 · not probability of profit</strong>
+          <span>Entry premium ask ₹{val(contract.entryPremium)} · illustrative premium stop ₹{val(contract.stopLossPremium)} · target ₹{val(contract.targetPremium)}</span>
+          <span>{contract.selectionReason}</span>
+          {contract.riskWarnings?.map((warning) => <small key={warning} className="option-warning">{warning}</small>)}
+        </>
+      )}
+      {contract.greeks?.providerGreeksRaw && (
+        <small>Raw provider Greeks (not unit-normalized): {JSON.stringify(contract.greeks.providerGreeksRaw)}</small>
+      )}
+      {contract.stale && <strong className="option-warning">Stale quote — excluded from live recommendations.</strong>}
+    </article>
+  );
+}
+
+function OptionsDashboard({ api, livePrices }) {
+  const [section, setSection] = useState("Index Options");
+  const [underlyings, setUnderlyings] = useState([]);
+  const [selected, setSelected] = useState("");
+  const [search, setSearch] = useState("");
+  const [chain, setChain] = useState(null);
+  const [expiry, setExpiry] = useState("");
+  const [minVolume, setMinVolume] = useState("1");
+  const [minOpenInterest, setMinOpenInterest] = useState("0");
+  const [maxSpreadPercent, setMaxSpreadPercent] = useState("5");
+  const [strategy, setStrategy] = useState("long-call");
+  const [strategyResult, setStrategyResult] = useState(null);
+  const [loading, setLoading] = useState(false);
+  const [error, setError] = useState("");
+  const [providerMessage, setProviderMessage] = useState("Checking provider access…");
+
+  useEffect(() => {
+    let active = true;
+    fetch(`${api}/api/options/status`)
+      .then(async (response) => {
+        const status = await response.json();
+        if (!response.ok) throw new Error(status.error || "Options status is unavailable.");
+        if (active) setProviderMessage(status.available
+          ? "Instrument master loaded; live account endpoint permissions are verified per request."
+          : status.reason || "Options market data is unavailable.");
+      })
+      .catch((statusError) => {
+        if (active) setProviderMessage(statusError.message);
+      });
+    fetch(`${api}/api/options/underlyings`)
+      .then(async (response) => {
+        const body = await response.json();
+        if (!response.ok) throw new Error(body.error || "Unable to load listed F&O underlyings.");
+        if (active) {
+          setUnderlyings(body.underlyings || []);
+          if (!selected && body.underlyings?.length) {
+            const firstIndex = body.underlyings.find(({ type }) => type === "index");
+            setSelected(firstIndex
+              ? `${firstIndex.exchange}:${firstIndex.symbol}`
+              : `${body.underlyings[0].exchange}:${body.underlyings[0].symbol}`);
+          }
+        }
+      })
+      .catch((listError) => {
+        if (active) setError(listError.message);
+      });
+    return () => { active = false; };
+  }, [api]);
+
+  const filteredUnderlyings = underlyings.filter(({ symbol, type }) => {
+    const typeMatches = section === "Index Options" ? type === "index"
+      : section === "Stock Options" ? type === "stock" : true;
+    return typeMatches && symbol.toLowerCase().includes(search.trim().toLowerCase());
+  });
+  const [selectedExchange, selectedSymbol] = selected.split(":");
+
+  async function loadChain() {
+    if (!selectedExchange || !selectedSymbol) {
+      setError("Select an underlying from the current provider instrument master.");
+      return;
+    }
+    setLoading(true);
+    setError("");
+    setStrategyResult(null);
+    try {
+      const response = await fetch(`${api}/api/options/chain`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          underlying: selectedSymbol,
+          exchange: selectedExchange,
+          expiry: expiry || undefined,
+          minVolume: Number(minVolume),
+          minOpenInterest: Number(minOpenInterest),
+          maxSpreadPercent: Number(maxSpreadPercent),
+        }),
+      });
+      const body = await response.json();
+      if (!response.ok) throw new Error(body.error || "Option chain is unavailable.");
+      setChain(body);
+      setExpiry(body.expiry);
+    } catch (loadError) {
+      setChain(null);
+      setError(loadError.message);
+    } finally {
+      setLoading(false);
+    }
+  }
+
+  async function calculateStrategy() {
+    if (!chain) return;
+    setLoading(true);
+    setError("");
+    try {
+      const response = await fetch(`${api}/api/options/strategy`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          underlying: selectedSymbol,
+          exchange: selectedExchange,
+          expiry: chain.expiry,
+          strategy,
+        }),
+      });
+      const body = await response.json();
+      if (!response.ok) throw new Error(body.error || "Strategy analysis is unavailable.");
+      setStrategyResult(body);
+    } catch (strategyError) {
+      setStrategyResult(null);
+      setError(strategyError.message);
+    } finally {
+      setLoading(false);
+    }
+  }
+
+  const strategyChoices = section === "Directional Strategies"
+    ? directionalStrategies
+    : section === "Non-Directional Hedging"
+      ? hedgingStrategies
+      : [...directionalStrategies, ...hedgingStrategies];
+  const selectedContracts = section === "Index Options" || section === "Stock Options"
+    ? (chain?.contracts || []).filter(({ optionType }) => optionType === "CE" || optionType === "PE")
+    : section === "Greeks"
+      ? (chain?.contracts || []).filter(({ greeks }) => Number.isFinite(greeks?.delta))
+      : section === "ATM Finder" ? (chain?.atm?.contracts || [])
+        : (chain?.contracts || []);
+
+  return (
+    <section className="options-workspace">
+      <section className="panel">
+        <div className="section-head">
+          <h3>F&O Intelligence · Paper analysis</h3>
+          <span className="tag">No orders</span>
+        </div>
+        <p className="hint">{providerMessage}</p>
+        <div className="option-tabs" aria-label="Options analysis tools">
+          {optionSections.map((item) => (
+            <button type="button" className={section === item ? "tab-active" : ""}
+              key={item} onClick={() => {
+                setSection(item);
+                const current = underlyings.find(({ exchange, symbol }) => `${exchange}:${symbol}` === selected);
+                if (
+                  (item === "Index Options" && current?.type !== "index")
+                  || (item === "Stock Options" && current?.type !== "stock")
+                ) {
+                  setSelected("");
+                  setChain(null);
+                  setExpiry("");
+                }
+                if (item === "Non-Directional Hedging") setStrategy("long-straddle");
+                else if (item === "Directional Strategies") setStrategy("long-call");
+                setStrategyResult(null);
+              }}>{item}</button>
+          ))}
+        </div>
+        <label>
+          Search available {section === "Index Options" ? "index" : section === "Stock Options" ? "stock" : ""} underlyings
+          <input value={search} onChange={(event) => setSearch(event.target.value)} placeholder="NIFTY, BANKNIFTY, RELIANCE…" />
+        </label>
+        <label>
+          Underlying and exchange (from current instrument master)
+          <select value={selected} onChange={(event) => {
+            setSelected(event.target.value);
+            setChain(null);
+            setExpiry("");
+            setStrategyResult(null);
+          }}>
+            <option value="">Select an available underlying</option>
+            {filteredUnderlyings.map((item) => (
+              <option key={`${item.exchange}:${item.symbol}`} value={`${item.exchange}:${item.symbol}`}>
+                {item.symbol} · {item.exchange} · {item.type}
+              </option>
+            ))}
+          </select>
+        </label>
+        <div className="two">
+          <label>
+            Expiry (actual listed contracts)
+            <select value={expiry} onChange={(event) => setExpiry(event.target.value)}>
+              <option value="">Nearest listed expiry</option>
+              {(chain?.expiries || []).map((date) => <option key={date} value={date}>{date}</option>)}
+            </select>
+          </label>
+          <label>
+            Maximum bid-ask spread (%)
+            <input inputMode="decimal" value={maxSpreadPercent} onChange={(event) => setMaxSpreadPercent(event.target.value)} />
+          </label>
+        </div>
+        <div className="two">
+          <label>Minimum volume<input inputMode="numeric" value={minVolume} onChange={(event) => setMinVolume(event.target.value)} /></label>
+          <label>Minimum OI (when provided)<input inputMode="numeric" value={minOpenInterest} onChange={(event) => setMinOpenInterest(event.target.value)} /></label>
+        </div>
+        <button type="button" onClick={loadChain} disabled={loading || !selected}>
+          {loading ? "Loading verified provider data…" : "Load live option chain"}
+        </button>
+        <p className="hint">
+          Live candidates require a fresh provider timestamp, positive two-sided market,
+          non-zero volume and the configured spread/liquidity filters. A missing provider
+          permission or missing data is reported as unavailable; no sample values are used.
+        </p>
+        {error && <div className="error" role="alert">{error}</div>}
+      </section>
+
+      {chain && (
+        <>
+          <section className="panel data-meta" aria-live="polite">
+            <b>{chain.underlying.symbol} · {chain.underlying.exchange} · {chain.expiry} · lot {chain.lotSize}</b>
+            <span>Spot ₹{val(chain.spot)} · {chain.spotTimestamp ? new Date(chain.spotTimestamp).toLocaleString() : "timestamp unavailable"}</span>
+            <span>Data {chain.dataStatus} · latest {chain.marketDataTimestamp ? new Date(chain.marketDataTimestamp).toLocaleString() : "unavailable"}</span>
+            {chain.spotStale && <strong className="option-warning">Underlying quote is stale or unavailable; live recommendations are suppressed.</strong>}
+            <span>Provider Greeks: {chain.greeksStatus.available ? "returned" : `unavailable · ${chain.greeksStatus.reason}`}</span>
+            <span>WebSocket: {chain.websocket?.available ? chain.websocket.status?.status || "subscribed" : chain.websocket?.reason || "unavailable"}</span>
+            <span>Rate assumption {(chain.assumptions.riskFreeRate * 100).toFixed(2)}% · dividend yield {(chain.assumptions.dividendYield * 100).toFixed(2)}% (configured assumptions, not live rates/dividends).</span>
+            {chain.futures && (
+              <span>Nearest listed future {chain.futures.symbol} · ₹{val(chain.futures.price)} · {chain.futures.stale ? "stale/unavailable" : chain.futures.directionVsSpot} vs spot</span>
+            )}
+          </section>
+
+          {section === "Option Buying Scanner" && (
+            <section className="panel">
+              <h3>CE and PE buying research</h3>
+              <p className="hint">Score is a selection heuristic, not probability of profit. Entry uses ask; premium stop/target are illustrative 50% loss / 50% gain levels. Verify risk and execution manually.</p>
+              {["CE", "PE"].map((kind) => (
+                <div key={kind}>
+                  <h4>{kind} · {chain.recommendations[kind].length ? "best eligible contracts" : "no eligible contract"}</h4>
+                  {chain.recommendations[kind].map((contract) => (
+                    <OptionContractCard key={contract.symbol} contract={contract} tick={livePrices[contract.symbol]} />
+                  ))}
+                  {!chain.recommendations[kind].length && <p className="hint">{chain.recommendations.unavailableReason}</p>}
+                </div>
+              ))}
+            </section>
+          )}
+
+          {section === "ATM Finder" && (
+            <section className="panel">
+              <h3>Nearest listed ATM strike: ₹{val(chain.atm.atmStrike)}</h3>
+              <p className="hint">Available ITM / ATM / OTM alternatives. Delta near 0.50 is preferred for long-option analysis only when market data and liquidity pass.</p>
+              <div className="option-grid">{selectedContracts.map((contract) => <OptionContractCard key={contract.symbol} contract={contract} tick={livePrices[contract.symbol]} />)}</div>
+            </section>
+          )}
+
+          {["Index Options", "Stock Options", "Option Chain", "Greeks"].includes(section) && (
+            <section className="panel">
+              <h3>{section} · {selectedContracts.length} listed contracts</h3>
+              {section === "Index Options" && <p className="hint">Only index contracts present in the current provider master are shown; expiry schedule and lot size come from listed contracts. SENSEX appears only when BFO instruments are present.</p>}
+              {section === "Stock Options" && <p className="hint">Underlying search is populated from eligible OPTSTK contracts in the current master.</p>}
+              <div className="option-grid">
+                {selectedContracts.map((contract) => <OptionContractCard key={contract.symbol} contract={contract} tick={livePrices[contract.symbol]} />)}
+              </div>
+            </section>
+          )}
+
+          {["Directional Strategies", "Non-Directional Hedging", "Strategy Payoff Analysis"].includes(section) && (
+            <section className="panel">
+              <h3>Defined paper strategy</h3>
+              <label>
+                Strategy
+                <select value={strategy} onChange={(event) => {
+                  setStrategy(event.target.value);
+                  setStrategyResult(null);
+                }}>
+                  {strategyChoices.map(([value, name]) => <option key={value} value={value}>{name}</option>)}
+                </select>
+              </label>
+              <button type="button" onClick={calculateStrategy} disabled={loading || chain.spotStale}>
+                Calculate from current bid/ask quotes
+              </button>
+              {strategyResult && (strategyResult.available ? (
+                <>
+                  <div className="data-meta">
+                    <b>{strategyResult.strategy} · {strategyResult.riskClassification}</b>
+                    <span>{strategyResult.netDebit > 0
+                      ? `Net debit ₹${val(strategyResult.netDebit)}`
+                      : `Net credit ₹${val(strategyResult.netCredit)}`}</span>
+                    <span>Maximum profit {strategyResult.maxProfitUnlimited ? "unlimited on upside" : `₹${val(strategyResult.maxProfit)}`} · maximum loss ₹{val(strategyResult.maxLoss)}</span>
+                    <span>Breakeven {strategyResult.breakeven.map((point) => `₹${val(point)}`).join(" / ")}</span>
+                    <span>Delta {val(strategyResult.greeks.delta)} · Gamma {val(strategyResult.greeks.gamma)} · Theta/day {val(strategyResult.greeks.thetaPerDay)} · Vega/IV point {val(strategyResult.greeks.vegaPerIvPoint)}</span>
+                    <span>Average leg IV {val(strategyResult.averageIvPercent)}% · Margin: unavailable without verified broker margin data.</span>
+                    <span>Volatility: {strategyResult.volatilityConsideration}</span>
+                    <span>Time decay: {strategyResult.timeDecayExposure}</span>
+                  </div>
+                  <h4>Legs (one actual lot per leg)</h4>
+                  <div className="option-grid">
+                    {strategyResult.legs.map((leg) => (
+                      <article className="option-card" key={`${leg.symbol}:${leg.side}`}>
+                        <b>{leg.side.toUpperCase()} {leg.optionType} ₹{val(leg.strike)}</b>
+                        <span>{leg.symbol} · {leg.expiry} · {leg.quantityUnits} units</span>
+                        <span>Entry premium ₹{val(leg.premium)} · quote {leg.timestamp ? new Date(leg.timestamp).toLocaleString() : "unavailable"}</span>
+                      </article>
+                    ))}
+                  </div>
+                  <h4>Expiry payoff samples (₹ underlying / ₹ total P&amp;L)</h4>
+                  <div className="payoff-grid">{strategyResult.expiryPayoff.map((point) => (
+                    <span key={point.underlyingPrice}>₹{val(point.underlyingPrice)} / ₹{val(point.pnl)}</span>
+                  ))}</div>
+                  <ul className="readings">{[...strategyResult.entryConditions, ...strategyResult.adjustmentConditions, ...strategyResult.exitConditions, ...strategyResult.warnings].map((warning) => <li key={warning}>{warning}</li>)}</ul>
+                </>
+              ) : (
+                <p className="option-warning" role="status">{strategyResult.unavailableReason || "Required live option legs are unavailable; no strategy is recommended."}</p>
+              ))}
+            </section>
+          )}
+
+          {chain.underlyingAnalysis && (
+            <section className="panel">
+              <h3>Completed-candle underlying analysis</h3>
+              <div className="data-meta">
+                <b>{chain.underlyingAnalysis.structure} · {chain.underlyingAnalysis.trendAlignment}</b>
+                <span>Breakout confirmation {chain.underlyingAnalysis.breakoutConfirmed ? "volume-confirmed" : "not confirmed"}</span>
+                <span>Support ₹{val(chain.underlyingAnalysis.support)} · Resistance ₹{val(chain.underlyingAnalysis.resistance)}</span>
+                <span>Paper suitability: {chain.underlyingAnalysis.paperAnalysisSuitability}</span>
+                <span>{chain.underlyingAnalysis.warning}</span>
+              </div>
+              <div className="option-grid">
+                {chain.underlyingAnalysis.timeframes.map((item) => (
+                  <article className="option-card" key={item.timeframe}>
+                    <b>{item.timeframe} · {item.unavailable ? "unavailable" : item.trend}</b>
+                    {item.unavailable ? <span>{item.reason}</span> : <>
+                      <span>Completed {new Date(item.latestCandleTime).toLocaleString()} · ₹{val(item.price)}</span>
+                      <span>Score {item.score} · breakout {item.breakout?.direction || "none"}</span>
+                      <span>Volume {item.volumeConfirmed === null ? "unavailable" : item.volumeConfirmed ? "confirmed" : "not confirmed"}</span>
+                      <span>Support ₹{val(item.support)} · Resistance ₹{val(item.resistance)}</span>
+                      <details>
+                        <summary>Indicators</summary>
+                        <div className="indicators">
+                          {Object.entries(item.indicators || {}).map(([name, value]) => (
+                            <div key={name}>
+                              <span>{name}</span>
+                              <b>{value && typeof value === "object" ? JSON.stringify(value) : val(value)}</b>
+                            </div>
+                          ))}
+                        </div>
+                      </details>
+                    </>}
+                  </article>
+                ))}
+              </div>
+            </section>
+          )}
+        </>
+      )}
+      <footer>
+        Paper research only. Greeks are estimates; provider Greek scaling is unspecified in endpoint documentation.
+        IV uses actual quotes when available. Rate/dividend assumptions are configurable and are not live financial inputs.
+      </footer>
+    </section>
+  );
 }
 
 function App() {
@@ -184,6 +582,8 @@ function App() {
           <h3>{tab} unavailable</h3>
           <p>{unavailable[tab]}</p>
         </section>
+      ) : tab === "F&O Intelligence" ? (
+        <OptionsDashboard api={API} livePrices={livePrices} />
       ) : (
       <>
       <section className="panel" aria-labelledby="scanner-title">

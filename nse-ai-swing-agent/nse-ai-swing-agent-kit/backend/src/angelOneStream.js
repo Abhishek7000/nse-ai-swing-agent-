@@ -81,6 +81,7 @@ class AngelOneStream extends EventEmitter {
     this.reconnectBaseMs = reconnectBaseMs;
     this.reconnectMaxMs = reconnectMaxMs;
     this.desired = new Map();
+    this.optionDesired = new Map();
     this.socket = null;
     this.reconnectTimer = null;
     this.heartbeatTimer = null;
@@ -95,7 +96,7 @@ class AngelOneStream extends EventEmitter {
       connected: this.connection === "connected",
       status: this.connection,
       lastUpdate: this.lastUpdate,
-      subscriptions: [...this.desired.keys()],
+      subscriptions: [...this.#allDesired().keys()],
     };
   }
 
@@ -106,19 +107,53 @@ class AngelOneStream extends EventEmitter {
       const instrument = await this.instruments.get(symbol);
       next.set(instrument.symbol, instrument);
     }
-    const removed = [...this.desired.values()].filter((item) => !next.has(item.symbol));
-    const added = [...next.values()].filter((item) => !this.desired.has(item.symbol));
+    const previous = this.#allDesired();
+    const removed = [...previous.values()].filter((item) => !next.has(item.symbol));
+    const added = [...next.values()].filter((item) => !previous.has(item.symbol));
     this.desired = next;
+    this.optionDesired.clear();
     if (this.connection === "connected") {
       if (removed.length) this.#sendSubscription(0, removed);
       if (added.length) this.#sendSubscription(1, added);
     }
-    if (this.desired.size) {
+    if (this.#allDesired().size) {
       this.stopped = false;
       if (!this.socket) await this.#connect();
     } else {
       this.stop();
     }
+  }
+
+  async setOptionSubscriptions(contracts) {
+    if (!Array.isArray(contracts)) throw new TypeError("Option subscriptions must be an array.");
+    const next = new Map();
+    for (const contract of contracts) {
+      if (
+        !contract || !/^\d{1,20}$/.test(contract.token)
+        || ![2, 4].includes(contract.exchangeType)
+        || typeof contract.symbol !== "string"
+      ) throw new TypeError("Option subscriptions must use validated NFO/BFO instrument-master records.");
+      next.set(contract.symbol, contract);
+    }
+    const previous = this.#allDesired();
+    const combined = new Map([...this.desired, ...next]);
+    const removed = [...previous.values()].filter((item) => !combined.has(item.symbol));
+    const added = [...combined.values()].filter((item) => !previous.has(item.symbol));
+    this.optionDesired = next;
+    if (this.connection === "connected") {
+      if (removed.length) this.#sendSubscription(0, removed);
+      if (added.length) this.#sendSubscription(1, added);
+    }
+    if (combined.size) {
+      this.stopped = false;
+      if (!this.socket) await this.#connect();
+    } else {
+      this.stop();
+    }
+  }
+
+  #allDesired() {
+    return new Map([...this.desired, ...this.optionDesired]);
   }
 
   async #connect() {
@@ -137,7 +172,7 @@ class AngelOneStream extends EventEmitter {
         if (this.socket !== socket) return;
         this.connection = "connected";
         this.reconnectCount = 0;
-        this.#sendSubscription(1, [...this.desired.values()]);
+        this.#sendSubscription(1, [...this.#allDesired().values()]);
         this.heartbeatTimer = this.setTimer(() => this.#heartbeat(), HEARTBEAT_MS);
         this.heartbeatTimer?.unref?.();
         this.emit("status", this.getStatus());
@@ -175,7 +210,7 @@ class AngelOneStream extends EventEmitter {
         : typeof data?.arrayBuffer === "function"
           ? Buffer.from(await data.arrayBuffer())
           : data;
-    const tokenMap = new Map([...this.desired.values()].map(({ token, symbol }) => [token, { symbol }]));
+    const tokenMap = new Map([...this.#allDesired().values()].map(({ token, symbol }) => [token, { symbol }]));
     const tick = parseMarketPacket(binary, tokenMap);
     if (!tick) return;
     tick.time = new Date(tick.time).toISOString();
@@ -218,7 +253,7 @@ class AngelOneStream extends EventEmitter {
   }
 
   #scheduleReconnect() {
-    if (this.stopped || !this.desired.size || this.reconnectTimer) return;
+    if (this.stopped || !this.#allDesired().size || this.reconnectTimer) return;
     const delay = Math.min(this.reconnectBaseMs * (2 ** this.reconnectCount), this.reconnectMaxMs);
     this.reconnectCount += 1;
     this.reconnectTimer = this.setTimer(() => {

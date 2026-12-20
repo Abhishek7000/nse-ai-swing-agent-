@@ -1,6 +1,13 @@
 import { validateCandles } from "./indicators.js";
 import { InstrumentMaster } from "./instrumentMaster.js";
 import { createRateLimiter } from "./rateLimiter.js";
+import {
+  contractGreeks,
+  expiryTimestamp,
+  normalizeOptionQuote,
+  parseMarketTimestamp,
+  withMoneyness,
+} from "./optionsIntelligence.js";
 
 const API_BASE = "https://apiconnect.angelone.in";
 const INTERVALS = Object.freeze({
@@ -14,6 +21,7 @@ const INTERVALS = Object.freeze({
   "1w": { api: "ONE_DAY", maxDays: 2000, defaultDays: 1800 },
 });
 const CACHE_TTL_MS = 60_000;
+const MAX_QUOTE_TOKENS = 50;
 
 function normalizeInterval(timeframe) {
   const interval = INTERVALS[timeframe];
@@ -110,6 +118,36 @@ function aggregateWeeklyCandles(candles) {
   return weeks;
 }
 
+function parseOptionGreekRows(payload) {
+  const rows = Array.isArray(payload) ? payload : payload?.data;
+  if (!Array.isArray(rows)) throw new TypeError("Angel One option Greeks response was unavailable.");
+  return rows.map((row) => ({
+    name: String(row?.name || "").toUpperCase(),
+    expiry: row?.expiry,
+    strike: Number(row?.strikePrice),
+    optionType: row?.optionType,
+    delta: row?.delta,
+    gamma: row?.gamma,
+    theta: row?.theta,
+    vega: row?.vega,
+    impliedVolatility: row?.impliedVolatility,
+    tradeVolume: row?.tradeVolume,
+  }));
+}
+
+function formatGreekExpiry(expiry) {
+  const timestamp = Date.parse(`${expiry}T00:00:00Z`);
+  if (!Number.isFinite(timestamp)) throw new TypeError("Option expiry is invalid.");
+  const date = new Date(timestamp);
+  const month = ["JAN", "FEB", "MAR", "APR", "MAY", "JUN", "JUL", "AUG", "SEP", "OCT", "NOV", "DEC"][date.getUTCMonth()];
+  return `${String(date.getUTCDate()).padStart(2, "0")}${month}${date.getUTCFullYear()}`;
+}
+
+function greekExpiryKey(expiry) {
+  if (typeof expiry !== "string") return "";
+  return /^\d{4}-\d{2}-\d{2}$/.test(expiry) ? formatGreekExpiry(expiry) : expiry.toUpperCase();
+}
+
 function createAngelOneAdapter({
   auth,
   instruments = new InstrumentMaster(),
@@ -119,6 +157,8 @@ function createAngelOneAdapter({
   baseUrl = API_BASE,
   cacheTtlMs = CACHE_TTL_MS,
   rateLimit = createRateLimiter(),
+  quoteRateLimit = createRateLimiter({ limits: [{ requests: 10, windowMs: 1000 }] }),
+  greekRateLimit = createRateLimiter({ limits: [{ requests: 1, windowMs: 1000 }] }),
   maxRetries = 2,
 } = {}) {
   if (!auth || typeof auth.ensureSession !== "function") {
@@ -127,16 +167,214 @@ function createAngelOneAdapter({
   const cache = new Map();
   const pending = new Map();
 
+  async function providerPost(path, body, limiter = quoteRateLimit) {
+    await limiter();
+    const session = await auth.ensureSession();
+    let response;
+    try {
+      response = await fetchImpl(`${baseUrl}${path}`, {
+        method: "POST",
+        headers: {
+          Accept: "application/json",
+          "Content-Type": "application/json",
+          "X-PrivateKey": auth.config.apiKey,
+          "X-UserType": "USER",
+          "X-SourceID": "WEB",
+          "X-ClientLocalIP": auth.config.localIp,
+          "X-ClientPublicIP": auth.config.publicIp,
+          "X-MACAddress": auth.config.macAddress,
+          Authorization: `Bearer ${session.jwtToken}`,
+        },
+        body: JSON.stringify(body),
+        signal: AbortSignal.timeout(15_000),
+      });
+    } catch {
+      throw Object.assign(new Error("Unable to reach the Angel One market-data service."), { status: 503 });
+    }
+    let result;
+    try {
+      result = await response.json();
+    } catch {
+      throw Object.assign(new Error("Angel One market-data service returned invalid JSON."), { status: 502 });
+    }
+    if (!response.ok || result?.status === false) {
+      if (response.status === 401) auth.invalidateSession?.();
+      const error = new Error(
+        response.status === 401 || response.status === 403
+          ? "Angel One rejected this market-data request; verify session and account permissions."
+          : `Angel One market-data request failed (${response.status || "provider error"}).`,
+      );
+      error.status = response.status >= 400 ? response.status : 502;
+      throw error;
+    }
+    return result;
+  }
+
+  async function getMarketQuotes(items) {
+    const quotes = new Map();
+    for (let offset = 0; offset < items.length; offset += MAX_QUOTE_TOKENS) {
+      const batch = items.slice(offset, offset + MAX_QUOTE_TOKENS);
+      const exchangeTokens = {};
+      for (const item of batch) {
+        (exchangeTokens[item.exchange] ||= []).push(item.token);
+      }
+      const result = await providerPost("/rest/secure/angelbroking/market/v1/quote", {
+        mode: "FULL",
+        exchangeTokens,
+      });
+      for (const quote of result?.data?.fetched || []) {
+        const token = String(quote.symbolToken || quote.symboltoken || "");
+        if (token) quotes.set(token, quote);
+      }
+    }
+    return quotes;
+  }
+
+  async function getProviderGreeks(name, expiry, exchange) {
+    if (exchange !== "NFO") return { available: false, reason: "Angel One Option Greeks are documented for NSE instruments only." };
+    try {
+      const result = await providerPost(
+        "/rest/secure/angelbroking/marketData/v1/optionGreek",
+        { name, expirydate: formatGreekExpiry(expiry) },
+        greekRateLimit,
+      );
+      const rows = parseOptionGreekRows(result);
+      return rows.length
+        ? { available: true, rows }
+        : { available: false, reason: "Angel One returned no Greek rows for this expiry." };
+    } catch (error) {
+      if (error.status === 404 || error.status === 405) {
+        try {
+          const result = await providerPost(
+            "/rest/secure/angelbroking/order/v1/optionGreek",
+            { name, expirydate: formatGreekExpiry(expiry) },
+            greekRateLimit,
+          );
+          const rows = parseOptionGreekRows(result);
+          return rows.length
+            ? { available: true, rows }
+            : { available: false, reason: "Angel One returned no Greek rows for this expiry." };
+        } catch (fallbackError) {
+          return { available: false, reason: fallbackError.message, status: fallbackError.status };
+        }
+      }
+      return { available: false, reason: error.message, status: error.status };
+    }
+  }
+
+  async function getOptionChain(symbol, exchange, requestedExpiry, {
+    now = Date.now(),
+    maxAgeMs = 5 * 60_000,
+    rate = 0.06,
+    dividend = 0,
+  } = {}) {
+    const allContracts = await instruments.getOptionContracts(symbol, exchange);
+    const options = allContracts.filter(({ instrumentType }) => instrumentType.startsWith("OPT"));
+    if (!options.length) {
+      throw Object.assign(new Error(`No current option contracts are listed for ${symbol} on ${exchange}.`), { status: 404 });
+    }
+    const expiries = [...new Set(options.map(({ expiry }) => expiry))]
+      .filter((expiry) => expiryTimestamp(expiry) >= now)
+      .sort();
+    if (!expiries.length) {
+      throw Object.assign(new Error(`No unexpired contracts are listed for ${symbol} on ${exchange}.`), { status: 404 });
+    }
+    const expiry = requestedExpiry || expiries[0];
+    if (!expiries.includes(expiry)) throw new TypeError("Expiry must match a current expiry in the instrument master.");
+    const underlyingExchange = exchange === "BFO" ? "BSE" : "NSE";
+    const underlying = typeof instruments.getUnderlying === "function"
+      ? await instruments.getUnderlying(symbol, underlyingExchange)
+      : await instruments.get(symbol);
+    const contracts = options.filter((item) => item.expiry === expiry)
+      .sort((a, b) => a.strike - b.strike || a.optionType.localeCompare(b.optionType));
+    const future = allContracts.filter((item) => item.instrumentType.startsWith("FUT"))
+      .filter((item) => expiryTimestamp(item.expiry) >= now)
+      .sort((a, b) => a.expiry.localeCompare(b.expiry))[0];
+    const quotes = await getMarketQuotes([
+      underlying,
+      ...contracts.map((item) => ({ ...item, exchange: item.exchange })),
+      ...(future ? [future] : []),
+    ]);
+    const spotQuote = quotes.get(underlying.token);
+    const spot = Number(spotQuote?.ltp);
+    const spotTimestamp = parseMarketTimestamp(
+      spotQuote?.exchTradeTime ?? spotQuote?.exchangeTradeTime
+      ?? spotQuote?.exchFeedTime ?? spotQuote?.exchangeFeedTime,
+    );
+    const spotStale = !Number.isFinite(spot) || spot <= 0 || spotTimestamp === null
+      || spotTimestamp > now + 30_000 || now - spotTimestamp > maxAgeMs;
+    const providerGreekResult = await getProviderGreeks(symbol, expiry, exchange);
+    const greekByContract = new Map((providerGreekResult.rows || []).map((row) => (
+      [`${row.name}:${greekExpiryKey(row.expiry)}:${row.optionType}:${Number(row.strike).toFixed(4)}`, row]
+    )));
+    const chain = contracts.map((contract) => {
+      const normalized = normalizeOptionQuote(contract, quotes.get(contract.token), { now, maxAgeMs });
+      const greek = greekByContract.get(
+        `${symbol.toUpperCase()}:${formatGreekExpiry(expiry)}:${contract.optionType}:${contract.strike.toFixed(4)}`,
+      );
+      const greeks = contractGreeks(normalized, {
+        spot,
+        now,
+        rate,
+        dividend,
+        providerGreeks: greek,
+      });
+      return {
+        ...normalized,
+        moneyness: Number.isFinite(spot) && spot > 0 ? withMoneyness(normalized, spot).moneyness : null,
+        greeks,
+      };
+    });
+    const futureQuote = future ? normalizeOptionQuote(future, quotes.get(future.token), { now, maxAgeMs }) : null;
+    const optionQuotesAvailable = chain.some((item) => item.dataStatus === "current");
+    return {
+      available: !spotStale && optionQuotesAvailable,
+      underlying: { symbol, exchange, type: contracts[0].instrumentType === "OPTIDX" ? "index" : "stock" },
+      spot: Number.isFinite(spot) && spot > 0 ? spot : null,
+      spotTimestamp: spotTimestamp === null ? null : new Date(spotTimestamp).toISOString(),
+      spotStale,
+      expiries,
+      expiry,
+      lotSize: contracts[0].lotSize,
+      contracts: chain,
+      futures: futureQuote ? {
+        symbol: futureQuote.symbol,
+        expiry: futureQuote.expiry,
+        price: futureQuote.ltp,
+        timestamp: futureQuote.timestamp,
+        stale: futureQuote.stale,
+        directionVsSpot: !futureQuote.stale && !spotStale
+          ? futureQuote.ltp > spot ? "above spot" : futureQuote.ltp < spot ? "below spot" : "at spot"
+          : null,
+      } : null,
+      greeksStatus: providerGreekResult.available
+        ? { provider: "Angel One Option Greeks", available: true }
+        : { provider: "Angel One Option Greeks", available: false, reason: providerGreekResult.reason },
+      dataStatus: spotStale ? "underlying-spot-stale-or-unavailable"
+        : optionQuotesAvailable ? "live-provider-quotes" : "option-quotes-unavailable-or-stale",
+      generatedAt: new Date(now).toISOString(),
+      marketDataTimestamp: chain.reduce((latest, item) => (
+        item.timestamp && (!latest || item.timestamp > latest) ? item.timestamp : latest
+      ), futureQuote?.timestamp || (spotTimestamp === null ? null : new Date(spotTimestamp).toISOString())),
+      assumptions: { riskFreeRate: rate, dividendYield: dividend },
+      providerNote: "Quote availability and freshness depend on the authenticated account and provider response.",
+    };
+  }
+
   async function getCandles(symbol, timeframe = "1day", options = {}) {
     const normalized = typeof symbol === "string" ? symbol.trim().toUpperCase() : "";
-    const range = normalizeDateRange(timeframe, options, now());
-    const cacheKey = `${normalized}:${timeframe === "1w" ? "weekly" : range.interval}:${range.from}:${range.to}`;
+    const { exchange = "NSE", ...dateOptions } = options;
+    if (!["NSE", "BSE"].includes(exchange)) throw new TypeError("Historical exchange must be NSE or BSE.");
+    const range = normalizeDateRange(timeframe, dateOptions, now());
+    const cacheKey = `${exchange}:${normalized}:${timeframe === "1w" ? "weekly" : range.interval}:${range.from}:${range.to}`;
     const cached = cache.get(cacheKey);
     if (cached && now() - cached.createdAt < cacheTtlMs) return cached.candles;
     if (pending.has(cacheKey)) return pending.get(cacheKey);
 
     const request = (async () => {
-      const instrument = await instruments.get(normalized);
+      const instrument = typeof instruments.getUnderlying === "function"
+        ? await instruments.getUnderlying(normalized, exchange)
+        : { ...(await instruments.get(normalized)), exchange };
       let lastError;
       for (let attempt = 0; attempt <= maxRetries; attempt += 1) {
         await rateLimit();
@@ -157,7 +395,7 @@ function createAngelOneAdapter({
               Authorization: `Bearer ${session.jwtToken}`,
             },
             body: JSON.stringify({
-              exchange: "NSE",
+              exchange: instrument.exchange,
               symboltoken: instrument.token,
               interval: range.interval,
               fromdate: range.from,
@@ -212,16 +450,19 @@ function createAngelOneAdapter({
     return { connected: false, lastUpdate: null, cacheEntries: cache.size };
   }
 
-  return { getCandles, getStatus, instruments };
+  return { getCandles, getMarketQuotes, getOptionChain, getProviderGreeks, getStatus, instruments };
 }
 
 export {
   CACHE_TTL_MS,
   INTERVALS,
+  MAX_QUOTE_TOKENS,
   aggregateWeeklyCandles,
   createAngelOneAdapter,
+  formatGreekExpiry,
   formatSmartApiDate,
   normalizeDateRange,
   normalizeInterval,
   parseHistoricalCandles,
+  parseOptionGreekRows,
 };

@@ -1,8 +1,9 @@
 # NSE AI Swing Trading Agent
 
-Phase 3 adds backend-only Angel One SmartAPI authentication and market data to the
-Phase 2 indicator engine, 100-symbol scanner, and mobile-first React dashboard. Results
-are research estimates; execution is manual only.
+Phase 4 extends the Phase 1/2 analysis engine and Phase 3 Angel One SmartAPI market-data
+integration with instrument-master-driven index/stock options, quote-based Greeks and
+IV, ATM recommendations, and paper-only strategy payoff analysis. Results are research
+estimates; execution is manual only.
 
 The application source and local setup instructions are in
 [`nse-ai-swing-agent/nse-ai-swing-agent-kit/`](nse-ai-swing-agent/nse-ai-swing-agent-kit/README.md).

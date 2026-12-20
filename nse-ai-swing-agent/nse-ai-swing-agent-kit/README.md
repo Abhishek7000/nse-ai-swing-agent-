@@ -1,7 +1,7 @@
 # NSE AI Swing Trading Agent — Mobile Web Kit
 
-A mobile-first, manual-execution research dashboard for NSE cash equities. The Phase 2
-indicator engine is integrated with Angel One SmartAPI authentication and market data.
+A mobile-first, manual-execution research dashboard for NSE cash equities and provider-listed
+F&O contracts. The Phase 2 indicator engine is integrated with Angel One SmartAPI authentication and market data.
 Scores and levels are research estimates, not trade recommendations or promises.
 
 ## Technical analysis
@@ -100,9 +100,73 @@ represent executable prices and gaps or slippage may cause different fills. Intr
 tabs share the scanner; a two-week holding limit and extended-swing fundamentals are
 not yet implemented.
 
-F&O, index options and Greeks, options hedging, MCX, news and watchlist tabs are placeholders, not
-implemented features. SmartAPI segment entitlements and real connectivity must be
-verified on the user's own account; news and fundamentals need an authorised provider.
+## F&O options intelligence
+
+The F&O workspace reads eligible OPTIDX/OPTSTK contracts (plus listed index futures)
+from the current Angel One instrument master, using provider symbols, segment, token,
+expiry, strike and lot size. It does not impose a weekly expiry schedule. NSE NFO
+indices/stocks appear only when present in the master; SENSEX appears only when a BFO
+contract is listed and quote access succeeds. Search and expiry choices are sourced
+from the published contract data.
+
+The backend uses Angel One's documented FULL quote endpoint for spot, option and
+front-future quotes. It presents LTP, depth bid/ask, volume, open interest, change in
+OI when returned, and provider timestamps. Missing timestamps, stale data (older than
+five minutes), zero bids, crossed quotes, missing prices or failed permissions are
+never treated as live opportunities. Only fresh two-sided quotes with non-zero volume
+and configured spread/OI filters can be recommended or used in a strategy payoff.
+WebSocket subscriptions are limited to listed ATM-neighbour contracts; access is
+account-dependent.
+
+The [Angel One SmartAPI documentation](https://smartapi.angelone.in/docs) describes
+FULL market quotes and the Option Greeks endpoint for NSE options, but the Greeks path
+is inconsistent between the documentation page and examples. The adapter tries the
+documented marketData path and a legacy order path only on 404/405. Endpoint access
+and actual account permissions are not known until a request succeeds. BFO Greeks
+fall back to the model. Provider Greek value scaling is not described in the endpoint
+documentation and is labelled accordingly. Normalized displayed Greeks use the tested Black–Scholes
+model; a valid provider IV is used as its volatility input, otherwise IV is solved
+from a fresh option bid/ask midpoint and live spot. Raw provider Greeks are shown
+separately because their unit scaling cannot be verified from documentation. No Greek
+or IV is fabricated when input data is missing, stale or near expiry.
+
+Model assumptions are annual continuously compounded risk-free rate 6% and dividend
+yield 0%, both configurable using `OPTIONS_RISK_FREE_RATE` and
+`OPTIONS_DIVIDEND_YIELD`. These are assumptions, not live rates or dividend forecasts.
+Model Delta is option value per ₹1 underlying move; Gamma is Delta change per ₹1 move;
+Theta is ₹ option value per calendar day; Vega is ₹ option value per 1 percentage-point
+IV change; IV is annualized percent. Provider raw values are labelled where their
+unit scaling is unspecified.
+
+ATM selection uses the nearest strike actually listed. The CE and PE buying scanner
+prefers absolute Delta near 0.50 but requires fresh quotes and liquidity. Its 0–100
+confidence value is a ranking heuristic, never probability of profit. Long-entry
+references use ask prices; illustrative premium risk levels and exit checks are
+research prompts, not orders.
+
+Long Call, Long Put, Bull Call Spread, Bear Put Spread, Long Straddle, Long Strangle,
+Iron Condor and Iron Butterfly payoff analysis uses actual contract quotes, strikes,
+lot sizes and expiry. Short option legs are included only when protected by farther
+long wings. Output includes leg quantities, debit/credit, expiry payoff, maximum
+profit/loss, breakeven, combined Greeks and exit/adjustment prompts. Payoff excludes
+fees, taxes, slippage and early exercise. Margin is unavailable unless verified
+broker margin data is provided; naked short options and order placement are not
+implemented.
+
+Options are combined with completed 5-minute, 15-minute, 1-hour, daily and weekly
+underlying candles. Incomplete bars are discarded before indicator/breakout analysis.
+The response includes trend alignment, volume-confirmed breakout status, support and
+resistance, and spot/front-future context when fresh futures quotes are available.
+Holiday calendars and dividends are not inferred. No directional or non-directional
+strategy is asserted when timeframes or required quotes are unavailable.
+
+The dashboard offers Index Options, Stock Options, Option Chain, Greeks, ATM Finder,
+Option Buying Scanner, Directional Strategies, Non-Directional Hedging and Strategy
+Payoff Analysis. Angel One API documentation does not verify the user's account
+entitlements, NFO/BFO quote access, WebSocket segment access, or availability of
+particular live contracts. Check `/api/options/status`; denied or missing capabilities
+are explicitly returned as unavailable. News/fundamentals and MCX remain unavailable
+without verified data providers.
 
 ## Risk controls and execution
 
@@ -125,6 +189,13 @@ verified on the user's own account; news and fundamentals need an authorised pro
   transactionCostPercent, slippagePercent}`
 - `POST /api/scan` with `{symbols?, timeframe, capital, riskPercent}`; requires an
   authenticated provider session
+- `GET /api/options/status` and `GET /api/options/underlyings`
+- `POST /api/options/chain` with `{underlying, exchange, expiry?, minVolume?,
+  minOpenInterest?, maxSpreadPercent?}`
+- `POST /api/options/strategy` with `{underlying, exchange, expiry, strategy}`
+  where strategy is `long-call`, `long-put`, `bull-call-spread`,
+  `bear-put-spread`, `long-straddle`, `long-strangle`, `iron-condor`, or
+  `iron-butterfly`
 
 Candle schema: `{time, open, high, low, close, volume}`. Supply oldest-first
 chronological candles. Indicator warm-ups are independent; SMA 200 requires at least

@@ -3,7 +3,9 @@ import assert from "node:assert/strict";
 import {
   aggregateWeeklyCandles,
   createAngelOneAdapter,
+  formatGreekExpiry,
   normalizeDateRange,
+  parseOptionGreekRows,
   parseHistoricalCandles,
 } from "../src/angelOneAdapter.js";
 
@@ -159,4 +161,122 @@ test("weekly requests aggregate daily history without colliding with daily cache
   assert.throws(() => normalizeDateRange("1w", {
     from: "2020-01-01T00:00:00Z", to: "2026-01-02T00:00:00Z",
   }, now), /at most 2000 calendar days/);
+});
+
+test("options adapter maps live NFO quotes and provider Greeks using actual listed contracts", async () => {
+  const timestamp = new Date(now).toISOString();
+  const contracts = [
+    { symbol: "NIFTY29JAN9926000CE", token: "101", name: "NIFTY", exchange: "NFO", instrumentType: "OPTIDX", optionType: "CE", strike: 26000, expiry: "2099-01-29", lotSize: 25, exchangeType: 2 },
+    { symbol: "NIFTY29JAN9926000PE", token: "102", name: "NIFTY", exchange: "NFO", instrumentType: "OPTIDX", optionType: "PE", strike: 26000, expiry: "2099-01-29", lotSize: 25, exchangeType: 2 },
+  ];
+  const requests = [];
+  const instruments = {
+    getOptionContracts: async () => contracts,
+    getUnderlying: async () => ({ symbol: "NIFTY", token: "999", exchange: "NSE", exchangeType: 1 }),
+  };
+  const adapter = createAngelOneAdapter({
+    auth: {
+      config: { apiKey: "server-only", localIp: "127.0.0.1", publicIp: "127.0.0.1", macAddress: "00:00:00:00:00:00" },
+      ensureSession: async () => ({ jwtToken: "server-token" }),
+    },
+    instruments,
+    now: () => now,
+    quoteRateLimit: async () => {},
+    greekRateLimit: async () => {},
+    fetchImpl: async (url, options) => {
+      const body = JSON.parse(options.body);
+      requests.push({ url, body, headers: options.headers });
+      if (url.endsWith("/marketData/v1/optionGreek")) {
+        return response({ status: true, data: [
+          { name: "NIFTY", expiry: "29JAN2099", strikePrice: "26000", optionType: "CE", delta: "0.51", gamma: "0.01", theta: "-2", vega: "4", impliedVolatility: "20" },
+        ] });
+      }
+      const tokens = Object.values(body.exchangeTokens).flat();
+      return response({ status: true, data: { fetched: tokens.map((token) => ({
+        symbolToken: token,
+        ltp: token === "999" ? 26000 : 100,
+        tradeVolume: 1000,
+        openInterest: token === "999" ? undefined : 5000,
+        exchTradeTime: timestamp,
+        depth: { buy: [{ price: token === "999" ? 25999 : 99 }], sell: [{ price: token === "999" ? 26001 : 101 }] },
+      })) } });
+    },
+  });
+  const chain = await adapter.getOptionChain("NIFTY", "NFO", undefined, { now });
+  assert.equal(chain.underlying.type, "index");
+  assert.equal(chain.spot, 26000);
+  assert.equal(chain.expiry, "2099-01-29");
+  assert.equal(chain.contracts.length, 2);
+  assert.equal(chain.contracts[0].greeks.source, "Black-Scholes model using Angel One IV");
+  assert.equal(chain.contracts[1].greeks.source, "Black-Scholes model from live bid/ask midpoint");
+  assert.deepEqual(requests[0].body.exchangeTokens.NFO, ["101", "102"]);
+  assert.equal(requests[0].body.mode, "FULL");
+  assert.equal(requests[1].body.expirydate, "29JAN2099");
+  assert.equal(requests[0].headers.Authorization, "Bearer server-token");
+  assert.equal(formatGreekExpiry("2099-01-29"), "29JAN2099");
+  assert.throws(() => parseOptionGreekRows({ status: false, data: null }), /Greeks response was unavailable/);
+});
+
+test("options adapter returns provider permission errors without inventing a chain", async () => {
+  const adapter = createAngelOneAdapter({
+    auth: {
+      config: { apiKey: "test", localIp: "127.0.0.1", publicIp: "127.0.0.1", macAddress: "00:00:00:00:00:00" },
+      ensureSession: async () => ({ jwtToken: "test" }),
+    },
+    instruments: {
+      getOptionContracts: async () => [{
+        symbol: "ABC29JAN99200CE", token: "123", name: "ABC", exchange: "NFO",
+        instrumentType: "OPTSTK", optionType: "CE", strike: 200, expiry: "2099-01-29", lotSize: 75,
+      }],
+      getUnderlying: async () => ({ symbol: "ABC", token: "456", exchange: "NSE" }),
+    },
+    now: () => now,
+    quoteRateLimit: async () => {},
+    fetchImpl: async () => response({ status: false, message: "permission denied" }, 403),
+  });
+  await assert.rejects(adapter.getOptionChain("ABC", "NFO", undefined, { now }), (error) => (
+    error.status === 403 && /permissions/.test(error.message)
+  ));
+});
+
+test("BFO SENSEX Greeks remain unavailable unless returned; BSE/BFO quotes are separately mapped", async () => {
+  const timestamp = new Date(now).toISOString();
+  const requests = [];
+  const adapter = createAngelOneAdapter({
+    auth: {
+      config: { apiKey: "test", localIp: "127.0.0.1", publicIp: "127.0.0.1", macAddress: "00:00:00:00:00:00" },
+      ensureSession: async () => ({ jwtToken: "test" }),
+    },
+    instruments: {
+      getOptionContracts: async () => [{
+        symbol: "SENSEX29JAN9975000PE", token: "701", name: "SENSEX", exchange: "BFO",
+        instrumentType: "OPTIDX", optionType: "PE", strike: 75000, expiry: "2099-01-29", lotSize: 20,
+      }],
+      getUnderlying: async (symbol, exchange) => {
+        assert.equal(exchange, "BSE");
+        return { symbol, token: "702", exchange, exchangeType: 3 };
+      },
+    },
+    now: () => now,
+    quoteRateLimit: async () => {},
+    fetchImpl: async (url, options) => {
+      const body = JSON.parse(options.body);
+      requests.push({ url, body });
+      return response({ status: true, data: { fetched: ["702", "701"].map((token) => ({
+        symbolToken: token,
+        ltp: token === "702" ? 75000 : 100,
+        tradeVolume: 100,
+        exchTradeTime: timestamp,
+        depth: { buy: [{ price: 99 }], sell: [{ price: 101 }] },
+      })) } });
+    },
+  });
+  const chain = await adapter.getOptionChain("SENSEX", "BFO", undefined, { now });
+  assert.equal(chain.underlying.exchange, "BFO");
+  assert.equal(chain.spot, 75000);
+  assert.equal(chain.contracts[0].greeks.source, "Black-Scholes model from live bid/ask midpoint");
+  assert.equal(chain.greeksStatus.available, false);
+  assert.equal(requests.length, 1);
+  assert.deepEqual(requests[0].body.exchangeTokens.BSE, ["702"]);
+  assert.deepEqual(requests[0].body.exchangeTokens.BFO, ["701"]);
 });

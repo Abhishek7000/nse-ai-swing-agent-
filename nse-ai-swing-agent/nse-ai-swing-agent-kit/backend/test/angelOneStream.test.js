@@ -112,3 +112,42 @@ test("stream manages subscriptions and reconnects after WebSocket close", async 
   assert.equal(stream.getStatus().connected, true);
   stream.stop();
 });
+
+test("stream subscribes to validated NFO options and decodes option tokens", async () => {
+  FakeWebSocket.instances = [];
+  const timers = makeTimers();
+  const stream = new AngelOneStream({
+    auth: {
+      config: { clientCode: "client", apiKey: "server-key" },
+      ensureSession: async () => ({ feedToken: "server-feed" }),
+    },
+    instruments: {
+      get: async (symbol) => ({ symbol, token: "2885", exchangeType: 1 }),
+    },
+    WebSocketImpl: FakeWebSocket,
+    setTimer: timers.setTimer,
+    clearTimer: timers.clearTimer,
+  });
+  await stream.setOptionSubscriptions([{
+    symbol: "NIFTY29JAN9926000CE", token: "101", exchangeType: 2,
+  }]);
+  const socket = FakeWebSocket.instances[0];
+  socket.open();
+  const subscription = JSON.parse(socket.sent[0]);
+  assert.equal(subscription.params.tokenList[0].exchangeType, 2);
+  assert.deepEqual(subscription.params.tokenList[0].tokens, ["101"]);
+  const tickData = packet();
+  tickData.fill(0, 2, 27);
+  tickData.write("101", 2);
+  let tick;
+  stream.on("tick", (value) => { tick = value; });
+  socket.dispatch("message", { data: tickData });
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(tick.symbol, "NIFTY29JAN9926000CE");
+  assert.equal(stream.getStatus().subscriptions.includes("NIFTY29JAN9926000CE"), true);
+  await assert.rejects(
+    stream.setOptionSubscriptions([{ symbol: "BAD", token: "bad", exchangeType: 2 }]),
+    /validated/,
+  );
+  stream.stop();
+});

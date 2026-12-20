@@ -13,6 +13,12 @@ import {
 import { AngelOneStream } from "./angelOneStream.js";
 import { validateAuthProtectionKey } from "./smartApiAuth.js";
 import { MAX_SYMBOLS, rankBreakouts, rankResults, scanSymbols } from "./scanner.js";
+import {
+  analyzeStrategy,
+  recommendOptions,
+  selectAtmAlternatives,
+} from "./optionsIntelligence.js";
+import { analyzeUnderlyingTimeframes } from "./optionsMarketAnalysis.js";
 
 const app = express();
 const port = Number(process.env.PORT || 5000);
@@ -36,6 +42,14 @@ const defaultRiskPercent = readPercentSetting("DEFAULT_RISK_PERCENT", 0.5, 100);
 if (defaultRiskPercent === 0) throw new TypeError("DEFAULT_RISK_PERCENT must be greater than 0.");
 const defaultTransactionCostPercent = readPercentSetting("TRANSACTION_COST_PERCENT", 0.05, 5);
 const defaultSlippagePercent = readPercentSetting("SLIPPAGE_PERCENT", 0.05, 5);
+const optionsRiskFreeRate = Number(process.env.OPTIONS_RISK_FREE_RATE ?? 0.06);
+const optionsDividendYield = Number(process.env.OPTIONS_DIVIDEND_YIELD ?? 0);
+if (!Number.isFinite(optionsRiskFreeRate) || optionsRiskFreeRate < -0.5 || optionsRiskFreeRate > 1) {
+  throw new TypeError("OPTIONS_RISK_FREE_RATE must be between -0.5 and 1.");
+}
+if (!Number.isFinite(optionsDividendYield) || optionsDividendYield < -0.5 || optionsDividendYield > 1) {
+  throw new TypeError("OPTIONS_DIVIDEND_YIELD must be between -0.5 and 1.");
+}
 
 const indicatorNames = [
   "VWAP", "RSI14", "MACD12-26-9", "SMA20/50/100/200", "EMA9/21/50/200",
@@ -99,6 +113,7 @@ function createRequestLimiter({ maximum, windowMs }) {
 
 const authRateLimit = createRequestLimiter({ maximum: 3, windowMs: 60_000 });
 const scanRateLimit = createRequestLimiter({ maximum: 5, windowMs: 60_000 });
+const optionsRateLimit = createRequestLimiter({ maximum: 10, windowMs: 60_000 });
 
 function broadcast(event, payload) {
   const message = `event: ${event}\ndata: ${JSON.stringify(payload)}\n\n`;
@@ -115,11 +130,25 @@ function attachStreamIfReady() {
     stream.on("tick", (tick) => broadcast("tick", tick));
     stream.on("status", (status) => broadcast("status", status));
     stream.on("session-expired", () => broadcast("status", { connected: false, status: "session-expired" }));
-    stream.on("stream-error", (error) => console.error("Angel One market stream error:", error.message));
+    stream.on("stream-error", () => console.error("Angel One market stream error; check provider connection status."));
     setAngelOneStream(stream);
     return stream;
   }
   return services.stream;
+}
+
+async function optionsRequestServices(res) {
+  const marketData = getMarketDataStatus();
+  if (!marketData.authenticated) {
+    res.status(503).json({ error: "Angel One is not authenticated. Option market data is unavailable.", available: false });
+    return null;
+  }
+  const services = getAngelOneServicesIfConfigured();
+  if (!services?.adapter || !services.instruments) {
+    res.status(503).json({ error: "No authorised options market-data provider is configured.", available: false });
+    return null;
+  }
+  return services;
 }
 
 app.get("/api/health", (_, res) => {
@@ -150,7 +179,158 @@ app.get("/api/config", (_, res) => {
     transactionCostPercent: defaultTransactionCostPercent,
     slippagePercent: defaultSlippagePercent,
     indicators: indicatorNames,
+    optionsEnabled: marketData.configured,
+    options: {
+      riskFreeRate: optionsRiskFreeRate,
+      dividendYield: optionsDividendYield,
+      execution: "paper-analysis-only",
+    },
   });
+});
+
+app.get("/api/options/status", async (_, res) => {
+  const services = getAngelOneServicesIfConfigured();
+  const authenticated = Boolean(services?.auth?.getStatus().authenticated);
+  if (!services?.instruments || !authenticated) {
+    return res.json({
+      configured: Boolean(services?.adapter),
+      authenticated,
+      available: false,
+      reason: services?.instruments ? "Authenticate the Angel One backend session to inspect F&O instruments." : "Angel One market-data provider is not configured.",
+      capabilities: {
+        instrumentMaster: "Unavailable until provider is configured",
+        optionQuotes: "Documented SmartAPI FULL quote endpoint; account permission not verified",
+        optionGreeks: "Documented for NSE; account permission and response not verified",
+        historicalCandles: "Existing SmartAPI implementation; F&O entitlement not verified",
+        websocket: "Existing SmartAPI WebSocket; segment entitlement not verified",
+        orderPlacement: "Disabled",
+      },
+    });
+  }
+  try {
+    const underlyings = await services.instruments.getOptionUnderlyings();
+    return res.json({
+      configured: true,
+      authenticated: true,
+      available: underlyings.length > 0,
+      underlyings,
+      capabilities: {
+        instrumentMaster: "Loaded from Angel One published instrument master",
+        optionQuotes: "Documented SmartAPI FULL quote endpoint; account permission verified only on successful quote",
+        optionGreeks: "Documented by Angel One for NSE; endpoint access checked per chain request",
+        historicalCandles: "Documented endpoint; F&O segment access not yet verified",
+        websocket: "Existing SmartAPI WebSocket integration; NFO/BFO subscription access checked on connection",
+        orderPlacement: "Disabled",
+      },
+      assumptions: { riskFreeRate: optionsRiskFreeRate, dividendYield: optionsDividendYield },
+    });
+  } catch (error) {
+    return res.status(error.status || 503).json({ available: false, error: error.message });
+  }
+});
+
+app.get("/api/options/underlyings", optionsRateLimit, async (_, res) => {
+  const services = await optionsRequestServices(res);
+  if (!services) return;
+  try {
+    const underlyings = await services.instruments.getOptionUnderlyings();
+    return res.json({ underlyings, generatedAt: new Date().toISOString() });
+  } catch (error) {
+    return res.status(error.status || 503).json({ error: error.message, available: false });
+  }
+});
+
+app.post("/api/options/chain", optionsRateLimit, async (req, res) => {
+  const services = await optionsRequestServices(res);
+  if (!services) return;
+  const { underlying, exchange, expiry, minVolume = 1, minOpenInterest = 0, maxSpreadPercent = 5 } = req.body || {};
+  if (
+    typeof underlying !== "string"
+    || !/^[A-Za-z0-9][A-Za-z0-9.&_-]{0,29}$/.test(underlying)
+    || (exchange !== undefined && !["NFO", "BFO"].includes(exchange))
+    || (expiry !== undefined && (typeof expiry !== "string" || !/^\d{4}-\d{2}-\d{2}$/.test(expiry)))
+    || ![minVolume, minOpenInterest, maxSpreadPercent].every((value) => typeof value === "number" && Number.isFinite(value))
+    || minVolume < 0 || minOpenInterest < 0 || maxSpreadPercent <= 0 || maxSpreadPercent > 100
+  ) {
+    return res.status(400).json({ error: "Provide a valid underlying, exchange, expiry and liquidity filters." });
+  }
+  try {
+    const choices = await services.instruments.getOptionUnderlyings();
+    const selected = choices.find((item) => item.symbol === underlying.toUpperCase()
+      && (!exchange || item.exchange === exchange));
+    if (!selected) return res.status(404).json({ error: "Underlying or exchange is not listed in the current option instrument master." });
+    const chain = await services.adapter.getOptionChain(selected.symbol, selected.exchange, expiry, {
+      rate: optionsRiskFreeRate,
+      dividend: optionsDividendYield,
+    });
+    const alternatives = chain.spot === null || chain.spotStale
+      ? { atmStrike: null, contracts: [] }
+      : selectAtmAlternatives(chain.contracts, chain.spot);
+    const recommendations = chain.spot === null || chain.spotStale
+      ? { CE: [], PE: [], unavailableReason: "A fresh underlying spot quote is required." }
+      : recommendOptions(chain.contracts, chain.spot, { minVolume, minOpenInterest, maxSpreadPercent });
+    const timeframes = await analyzeUnderlyingTimeframes(selected.symbol, {
+      fetchCandles: getCandles,
+      exchange: selected.exchange === "BFO" ? "BSE" : "NSE",
+    });
+    let websocket = { available: false, reason: "WebSocket stream is not authenticated." };
+    const stream = attachStreamIfReady();
+    if (stream && alternatives.contracts.length) {
+      try {
+        await stream.setOptionSubscriptions(alternatives.contracts);
+        websocket = { available: true, status: stream.getStatus() };
+      } catch (error) {
+        websocket = { available: false, reason: error.message };
+      }
+    }
+    return res.json({
+      ...chain,
+      atm: alternatives,
+      recommendations,
+      websocket,
+      filters: { minVolume, minOpenInterest, maxSpreadPercent },
+      underlyingAnalysis: timeframes,
+    });
+  } catch (error) {
+    return res.status(error.status || (error instanceof TypeError ? 400 : 502))
+      .json({ available: false, error: error.message });
+  }
+});
+
+app.post("/api/options/strategy", optionsRateLimit, async (req, res) => {
+  const services = await optionsRequestServices(res);
+  if (!services) return;
+  const { underlying, exchange, expiry, strategy } = req.body || {};
+  if (
+    typeof underlying !== "string"
+    || !/^[A-Za-z0-9][A-Za-z0-9.&_-]{0,29}$/.test(underlying)
+    || !["NFO", "BFO"].includes(exchange)
+    || typeof expiry !== "string" || !/^\d{4}-\d{2}-\d{2}$/.test(expiry)
+    || typeof strategy !== "string"
+  ) return res.status(400).json({ error: "Provide a valid underlying, exchange, expiry and paper strategy." });
+  try {
+    const selected = (await services.instruments.getOptionUnderlyings()).find((item) => (
+      item.symbol === underlying.toUpperCase() && item.exchange === exchange
+    ));
+    if (!selected) return res.status(404).json({ error: "Underlying is not present in the current option instrument master." });
+    const chain = await services.adapter.getOptionChain(selected.symbol, selected.exchange, expiry, {
+      rate: optionsRiskFreeRate,
+      dividend: optionsDividendYield,
+    });
+    const result = chain.spot === null || chain.spotStale
+      ? { available: false, strategy, unavailableReason: "A fresh underlying spot quote is required." }
+      : analyzeStrategy(strategy, chain.contracts, chain.spot);
+    return res.json({
+      ...result,
+      underlying: selected,
+      generatedAt: chain.generatedAt,
+      marketDataTimestamp: chain.marketDataTimestamp,
+      manualExecution: true,
+    });
+  } catch (error) {
+    return res.status(error.status || (error instanceof TypeError ? 400 : 502))
+      .json({ available: false, error: error.message });
+  }
 });
 
 app.post("/api/analyze", (req, res) => {
