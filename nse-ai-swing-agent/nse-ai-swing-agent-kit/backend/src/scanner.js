@@ -2,9 +2,11 @@ import { analyzeCandles, validateRiskInputs } from "./analysis.js";
 import { getCandles } from "./marketData.js";
 
 const MAX_SYMBOLS = 100;
+const MAX_BREAKOUTS = 30;
+const BREAKOUT_LOOKBACK = 20;
 const DEFAULT_CONCURRENCY = 5;
 const SYMBOL_PATTERN = /^[A-Z0-9][A-Z0-9.&_-]{0,29}$/;
-const SUPPORTED_TIMEFRAMES = new Set(["1m", "5m", "15m", "1d", "1day", "daily"]);
+const SUPPORTED_TIMEFRAMES = new Set(["1m", "5m", "15m", "1h", "1d", "1day", "daily"]);
 
 function normalizeSymbols(symbols) {
   if (!Array.isArray(symbols) || symbols.length === 0 || symbols.length > MAX_SYMBOLS) {
@@ -19,6 +21,33 @@ function normalizeSymbols(symbols) {
   return [...new Set(normalized)];
 }
 
+function findBreakout(candles, atr) {
+  if (candles.length <= BREAKOUT_LOOKBACK) return null;
+  const previous = candles.slice(-BREAKOUT_LOOKBACK - 1, -1);
+  const latest = candles.at(-1);
+  const resistance = Math.max(...previous.map((candle) => candle.high));
+  const support = Math.min(...previous.map((candle) => candle.low));
+  const direction = latest.close > resistance ? "bullish" : latest.close < support ? "bearish" : null;
+  if (!direction) return null;
+
+  const level = direction === "bullish" ? resistance : support;
+  const averageVolume = previous.reduce((sum, candle) => sum + candle.volume, 0) / previous.length;
+  const volumeRatio = averageVolume > 0 ? latest.volume / averageVolume : null;
+  const distancePercent = Math.abs(latest.close - level) / level * 100;
+  const distanceAtr = Number.isFinite(atr) && atr > 0 ? Math.abs(latest.close - level) / atr : null;
+  return {
+    direction,
+    level,
+    candleTime: latest.time,
+    volume: latest.volume,
+    averageVolume,
+    volumeRatio,
+    volumeConfirmed: volumeRatio === null ? null : volumeRatio > 1,
+    distancePercent,
+    distanceAtr,
+  };
+}
+
 async function scanSymbols({
   symbols,
   timeframe = "1day",
@@ -31,7 +60,7 @@ async function scanSymbols({
 }) {
   const tickers = normalizeSymbols(symbols);
   if (typeof timeframe !== "string" || !SUPPORTED_TIMEFRAMES.has(timeframe)) {
-    throw new TypeError("Timeframe must be one of 1m, 5m, 15m, or 1day.");
+    throw new TypeError("Timeframe must be one of 1m, 5m, 15m, 1h, or 1day.");
   }
   validateRiskInputs(capital, riskPercent);
   if (!Number.isInteger(concurrency) || concurrency < 1) {
@@ -55,15 +84,17 @@ async function scanSymbols({
       const symbol = tickers[index];
       try {
         const candles = await fetchCandles(symbol, timeframe);
+        const analysis = analyzeCandles(candles, {
+          capital,
+          riskPercent,
+          timeframe,
+          transactionCostPercent,
+          slippagePercent,
+        });
         results[index] = {
           symbol,
-          ...analyzeCandles(candles, {
-            capital,
-            riskPercent,
-            timeframe,
-            transactionCostPercent,
-            slippagePercent,
-          }),
+          ...analysis,
+          breakout: findBreakout(candles, analysis.indicators.atr14),
         };
       } catch (error) {
         results[index] = { symbol, error: error.message || "Unable to analyze symbol." };
@@ -87,11 +118,28 @@ function rankResults(results, limit = 5) {
     .map((result, index) => ({ ...result, rank: index + 1 }));
 }
 
+function rankBreakouts(results) {
+  return results
+    .filter((result) => !result.error && result.breakout)
+    .sort((left, right) => (
+      Number(right.breakout.volumeConfirmed === true) - Number(left.breakout.volumeConfirmed === true)
+      || (right.breakout.distanceAtr ?? -1) - (left.breakout.distanceAtr ?? -1)
+      || right.breakout.distancePercent - left.breakout.distancePercent
+      || left.symbol.localeCompare(right.symbol)
+    ))
+    .slice(0, MAX_BREAKOUTS)
+    .map((result, index) => ({ ...result, rank: index + 1 }));
+}
+
 export {
+  BREAKOUT_LOOKBACK,
   DEFAULT_CONCURRENCY,
+  MAX_BREAKOUTS,
   MAX_SYMBOLS,
   SUPPORTED_TIMEFRAMES,
   normalizeSymbols,
+  findBreakout,
+  rankBreakouts,
   rankResults,
   scanSymbols,
 };

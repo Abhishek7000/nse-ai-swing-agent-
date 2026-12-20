@@ -12,7 +12,7 @@ import {
 } from "./marketData.js";
 import { AngelOneStream } from "./angelOneStream.js";
 import { validateAuthProtectionKey } from "./smartApiAuth.js";
-import { MAX_SYMBOLS, rankResults, scanSymbols } from "./scanner.js";
+import { MAX_SYMBOLS, rankBreakouts, rankResults, scanSymbols } from "./scanner.js";
 
 const app = express();
 const port = Number(process.env.PORT || 5000);
@@ -233,12 +233,15 @@ app.post("/api/scan", scanRateLimit, async (req, res) => {
       slippagePercent,
     });
     const topFive = rankResults(results, 5);
+    const breakoutCandidates = rankBreakouts(results);
     const stream = attachStreamIfReady();
     if (stream) await stream.setSubscriptions(topFive.map(({ symbol }) => symbol));
     return res.json({
       timeframe,
       results,
       topFive,
+      breakoutCandidates,
+      topFiveBreakouts: breakoutCandidates.slice(0, 5),
       symbolsScanned: results.length,
       generatedAt: new Date().toISOString(),
     });

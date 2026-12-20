@@ -34,7 +34,7 @@ The frontend uses `VITE_API_URL`; the default is `http://localhost:5000`.
 ## Angel One SmartAPI configuration
 
 The backend includes SmartAPI login, token refresh/logout, historical NSE candles
-(1-minute, 5-minute, 15-minute and daily), a daily-cached official instrument master,
+(1-minute, 5-minute, 15-minute, 1-hour and daily), a daily-cached official instrument master,
 and Angel One's market-data WebSocket. Data remains unavailable until credentials are
 configured and the protected login endpoint succeeds. No API credentials, JWT, refresh
 token, or feed token are sent to React.
@@ -61,7 +61,7 @@ feed token exist only in backend memory; process restart clears the session. Ses
 expiry and refresh are checked server-side.
 
 Historical requests are bounded to 30 calendar days for 1-minute candles, 100 days
-for 5-minute, 200 days for 15-minute, and 2000 days for daily candles. Historical calls
+for 5-minute, 200 days for 15-minute, 400 days for 1-hour, and 2000 days for daily candles. Historical calls
 are paced at a conservative maximum of 3 requests/second, 180/minute and 5000/hour,
 with in-flight request deduplication, short-lived candle caching and bounded retries.
 Verify the current API entitlements and limits on your Angel One account.
@@ -75,6 +75,22 @@ The browser receives sanitized server-sent events, never broker authentication d
 No sample market data is substituted when the provider is unavailable. Angel One API
 access and historical availability depend on account entitlements; mocked tests do not
 verify real authentication or live data retrieval.
+
+The scan also returns at most 30 breakout candidates and their first five as
+`topFiveBreakouts`, without changing the existing confluence `topFive`. A bullish
+breakout closes above the preceding 20 candles' highest high; a bearish breakout
+closes below their lowest low. Volume is confirmed only when it exceeds the mean
+volume of those 20 candles; a zero mean makes confirmation unavailable. Candidates
+rank confirmed volume first, then breakout distance in ATRs, then percentage distance.
+The latest candle may still be forming or stale, so these are provisional research
+signals, not verified or guaranteed trades. The dashboard offers 5-minute, 15-minute
+1-hour and daily scans; weekly support is not yet implemented. Intraday and swing
+tabs share the scanner; a two-week holding limit and extended-swing fundamentals are
+not yet implemented.
+
+Index options, options hedging, MCX, news and watchlist tabs are placeholders, not
+implemented features. SmartAPI segment entitlements and real connectivity must be
+verified on the user's own account; news and fundamentals need an authorised provider.
 
 ## Risk controls and execution
 

@@ -7,6 +7,7 @@ const INTERVALS = Object.freeze({
   "1m": { api: "ONE_MINUTE", maxDays: 30, defaultDays: 10 },
   "5m": { api: "FIVE_MINUTE", maxDays: 100, defaultDays: 60 },
   "15m": { api: "FIFTEEN_MINUTE", maxDays: 200, defaultDays: 100 },
+  "1h": { api: "ONE_HOUR", maxDays: 400, defaultDays: 200 },
   "1d": { api: "ONE_DAY", maxDays: 2000, defaultDays: 400 },
   "1day": { api: "ONE_DAY", maxDays: 2000, defaultDays: 400 },
   "daily": { api: "ONE_DAY", maxDays: 2000, defaultDays: 400 },
@@ -15,7 +16,7 @@ const CACHE_TTL_MS = 60_000;
 
 function normalizeInterval(timeframe) {
   const interval = INTERVALS[timeframe];
-  if (!interval) throw new TypeError("Timeframe must be one of 1m, 5m, 15m, or 1day.");
+  if (!interval) throw new TypeError("Timeframe must be one of 1m, 5m, 15m, 1h, or 1day.");
   return interval;
 }
 

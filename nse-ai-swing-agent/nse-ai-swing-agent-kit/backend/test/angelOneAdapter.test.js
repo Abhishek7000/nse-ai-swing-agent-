@@ -44,6 +44,11 @@ test("date range validation maps official intervals and uses India Standard Time
     from: "2026-01-01T00:00:00Z",
     to: "2026-01-02T00:00:00Z",
   }, now).from, "2026-01-01 05:30");
+  assert.equal(normalizeDateRange("1h", {}, now).interval, "ONE_HOUR");
+  assert.throws(() => normalizeDateRange("1h", {
+    from: "2024-01-01T00:00:00Z",
+    to: "2026-01-02T00:00:00Z",
+  }, now), /at most 400 calendar days/);
   assert.throws(() => normalizeDateRange("3m", {}, now), /one of 1m, 5m, 15m/);
   assert.throws(() => normalizeDateRange("1m", {
     from: "2025-11-01T00:00:00Z",
@@ -86,4 +91,24 @@ test("historical requests deduplicate concurrent calls, cache candles, and retry
   assert.deepEqual(first, duplicate);
   assert.deepEqual(await adapter.getCandles("RELIANCE", "1day", range), first);
   assert.equal(requests, 2);
+});
+
+test("hourly history sends the broker ONE_HOUR interval", async () => {
+  let interval;
+  const adapter = createAngelOneAdapter({
+    auth: {
+      config: { apiKey: "test", localIp: "127.0.0.1", publicIp: "127.0.0.1", macAddress: "00:00:00:00:00:00" },
+      ensureSession: async () => ({ jwtToken: "test" }),
+    },
+    instruments,
+    now: () => now,
+    rateLimit: async () => {},
+    fetchImpl: async (_, options) => {
+      interval = JSON.parse(options.body).interval;
+      return response({ status: true, data: candles });
+    },
+  });
+  const result = await adapter.getCandles("RELIANCE", "1h");
+  assert.equal(interval, "ONE_HOUR");
+  assert.equal(result.length, 2);
 });

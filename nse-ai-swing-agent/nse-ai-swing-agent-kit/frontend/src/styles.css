@@ -16,7 +16,8 @@ body {
 }
 
 button,
-input {
+input,
+select {
   font: inherit;
 }
 
@@ -167,7 +168,8 @@ small {
   font-size: 12px;
 }
 
-.panel input {
+.panel input,
+.panel select {
   display: block;
   width: 100%;
   min-height: 46px;
@@ -181,9 +183,41 @@ small {
 }
 
 .panel input:focus-visible,
+.panel select:focus-visible,
 button:focus-visible {
   outline: 2px solid #bdb6ff;
   outline-offset: 2px;
+}
+
+.tabs {
+  display: flex;
+  gap: 7px;
+  overflow-x: auto;
+  padding: 4px 0;
+}
+
+.tabs button {
+  flex: 0 0 auto;
+  width: auto;
+  margin: 0;
+  padding: 8px 12px;
+  background: #25334a;
+  font-size: 12px;
+}
+
+.tabs .tab-active {
+  background: #7768ff;
+}
+
+.breakout-row {
+  display: grid;
+  gap: 5px;
+  margin: 10px 0;
+  border-radius: 10px;
+  padding: 12px;
+  background: #0c1626;
+  font-size: 12px;
+  overflow-wrap: anywhere;
 }
 
 .two > * {

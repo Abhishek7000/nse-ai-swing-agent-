@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { MAX_SYMBOLS, normalizeSymbols, rankResults, scanSymbols } from "../src/scanner.js";
+import { MAX_SYMBOLS, findBreakout, normalizeSymbols, rankBreakouts, rankResults, scanSymbols } from "../src/scanner.js";
 
 const start = Date.UTC(2025, 0, 1, 4);
 const candles = Array.from({ length: 40 }, (_, index) => {
@@ -107,4 +107,60 @@ test("scanner rejects invalid transaction-cost inputs before fetching data", asy
     /Transaction cost percent must be between 0 and 5/,
   );
   assert.equal(requested, false);
+});
+
+test("breakouts compare the latest close and volume against the preceding 20 candles", () => {
+  const previous = Array.from({ length: 20 }, () => ({ high: 110, low: 90, volume: 100 }));
+  const bullish = findBreakout([...previous, { time: "latest", close: 112, volume: 150 }], 4);
+  assert.equal(bullish.direction, "bullish");
+  assert.equal(bullish.level, 110);
+  assert.equal(bullish.volumeRatio, 1.5);
+  assert.equal(bullish.volumeConfirmed, true);
+  assert.equal(bullish.distanceAtr, 0.5);
+  const bearish = findBreakout([...previous, { time: "latest", close: 88, volume: 50 }], 4);
+  assert.equal(bearish.direction, "bearish");
+  assert.equal(bearish.level, 90);
+  assert.equal(bearish.volumeConfirmed, false);
+  assert.equal(findBreakout([...previous, { close: 110, volume: 100 }], 4), null);
+  assert.equal(findBreakout(previous, 4), null);
+  const noVolume = previous.map((candle) => ({ ...candle, volume: 0 }));
+  assert.equal(findBreakout([...noVolume, { close: 112, volume: 0 }], 4).volumeConfirmed, null);
+});
+
+test("breakout ranking prioritizes volume-confirmed moves and caps the result at 30", () => {
+  const results = Array.from({ length: 35 }, (_, index) => ({
+    symbol: `S${String(index).padStart(2, "0")}`,
+    breakout: {
+      volumeConfirmed: index === 0,
+      distanceAtr: index,
+      distancePercent: index,
+    },
+  }));
+  results.push({ symbol: "ERROR", error: "unavailable" });
+  const ranked = rankBreakouts(results);
+  assert.equal(ranked.length, 30);
+  assert.equal(ranked[0].symbol, "S00");
+  assert.equal(ranked[1].symbol, "S34");
+  assert.equal(ranked[29].rank, 30);
+});
+
+test("scanner attaches breakout analysis without changing its existing analysis", async () => {
+  const breakoutCandles = [...candles.slice(0, -1), { ...candles.at(-1), high: 142, close: 141 }];
+  const results = await scanSymbols({ symbols: ["AAA"], fetchCandles: async () => breakoutCandles });
+  assert.equal(results[0].breakout.direction, "bullish");
+  assert.ok(Number.isFinite(results[0].score));
+});
+
+test("scanner accepts hourly candles and forwards the timeframe to the provider", async () => {
+  let receivedTimeframe;
+  const results = await scanSymbols({
+    symbols: ["AAA"],
+    timeframe: "1h",
+    fetchCandles: async (_symbol, timeframe) => {
+      receivedTimeframe = timeframe;
+      return candles;
+    },
+  });
+  assert.equal(receivedTimeframe, "1h");
+  assert.equal(results[0].error, undefined);
 });

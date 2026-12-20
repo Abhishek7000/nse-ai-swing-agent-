@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 
 const API = import.meta.env.VITE_API_URL || "http://localhost:5000";
 const names = [
@@ -6,6 +6,17 @@ const names = [
   "EMA 9 / 21 / 50 / 200", "ATR 14", "Bollinger Bands", "ADX / +DI / -DI",
   "Supertrend", "Stochastic", "Volume SMA 20", "Pivot levels",
 ];
+const tabs = [
+  "Equity Breakouts", "Intraday", "Swing", "Index Options",
+  "Options Hedging", "MCX Commodities", "News", "Watchlist",
+];
+const unavailable = {
+  "Index Options": "Option-chain data and account access have not been verified or integrated.",
+  "Options Hedging": "Paper strategy analysis is not implemented; no option legs or payoff data are available.",
+  "MCX Commodities": "MCX account access and commodity data have not been verified or integrated.",
+  News: "No authorised news or fundamentals provider is configured.",
+  Watchlist: "A persistent watchlist is not implemented.",
+};
 
 function val(value) {
   return value === null || value === undefined || !Number.isFinite(value)
@@ -27,6 +38,10 @@ function App() {
   const [slippage, setSlippage] = useState("0.05");
   const [result, setResult] = useState(null);
   const [error, setError] = useState("");
+  const [tab, setTab] = useState("Equity Breakouts");
+  const [timeframe, setTimeframe] = useState("1day");
+  const [scanning, setScanning] = useState(false);
+  const scanId = useRef(0);
 
   useEffect(() => {
     let active = true;
@@ -94,6 +109,8 @@ function App() {
   }, []);
 
   async function scan() {
+    const requestId = ++scanId.current;
+    setScanning(true);
     setError("");
     setResult(null);
     try {
@@ -107,15 +124,28 @@ function App() {
           riskPercent: Number(risk),
           transactionCostPercent: Number(transactionCosts),
           slippagePercent: Number(slippage),
-          timeframe: "1day",
+          timeframe,
         }),
       });
       const body = await response.json();
       if (!response.ok) throw new Error(body.error || "Scan failed");
-      setResult(body);
+      if (requestId === scanId.current) setResult(body);
     } catch (scanError) {
-      setError(scanError.message);
+      if (requestId === scanId.current) setError(scanError.message);
+    } finally {
+      if (requestId === scanId.current) setScanning(false);
     }
+  }
+
+  function selectTab(next) {
+    scanId.current += 1;
+    setScanning(false);
+    setTab(next);
+    if (next === "Intraday") setTimeframe("5m");
+    if (next === "Swing") setTimeframe("1day");
+    setResult(null);
+    setError("");
+    setLivePrices({});
   }
 
   return (
@@ -140,11 +170,42 @@ function App() {
         <p>Technical confluence, risk sizing and structured levels — without automatic order placement.</p>
       </section>
 
+      <nav className="tabs" aria-label="Research sections">
+        {tabs.map((name) => (
+          <button key={name} type="button" className={tab === name ? "tab-active" : ""}
+            aria-current={tab === name ? "page" : undefined} onClick={() => selectTab(name)}>
+            {name}
+          </button>
+        ))}
+      </nav>
+
+      {unavailable[tab] ? (
+        <section className="panel" role="status">
+          <h3>{tab} unavailable</h3>
+          <p>{unavailable[tab]}</p>
+        </section>
+      ) : (
+      <>
       <section className="panel" aria-labelledby="scanner-title">
         <div className="section-head">
-          <h3 id="scanner-title">Daily stock scanner</h3>
-          <span className="tag">NSE · Swing</span>
+          <h3 id="scanner-title">{tab} stock scanner</h3>
+          <span className="tag">NSE · Research</span>
         </div>
+        <label>
+          Candle timeframe
+          <select value={timeframe} onChange={(event) => {
+            scanId.current += 1;
+            setScanning(false);
+            setTimeframe(event.target.value);
+            setResult(null);
+            setLivePrices({});
+          }}>
+            <option value="5m">5 minutes</option>
+            <option value="15m">15 minutes</option>
+            <option value="1h">1 hour</option>
+            <option value="1day">Daily</option>
+          </select>
+        </label>
         <label>
           Symbols (comma separated; blank scans 100 NSE equities)
           <input
@@ -192,30 +253,66 @@ function App() {
             />
           </label>
         </div>
-        <button type="button" onClick={scan} disabled={!scannerEnabled}>
-          {scannerEnabled ? "Run manual research scan" : "Live scan unavailable"}
+        <button type="button" onClick={scan} disabled={!scannerEnabled || scanning}>
+          {scanning ? "Scanning…" : scannerEnabled ? "Run manual research scan" : "Live scan unavailable"}
         </button>
         <p className="hint">
           {scannerEnabled
             ? "Angel One session is authenticated. Results are research estimates only."
             : "Live scanning is disabled until an authorised market-data adapter is configured. No sample prices or fake signals are shown."}
         </p>
+        {tab === "Swing" && <p className="hint">A two-week holding limit and extended-swing fundamentals are not implemented.</p>}
         {error && <div className="error" role="alert">{error}</div>}
       </section>
 
       {result && (
         <section className="panel data-meta" aria-live="polite">
-          <b>{result.symbolsScanned} symbols scanned</b>
+          <b>{result.symbolsScanned} symbols attempted · {result.timeframe}</b>
+          <span>{result.results.filter((row) => row.error).length} symbols failed</span>
           <span>Last scan: {new Date(result.generatedAt).toLocaleString()}</span>
           <span>Last market update: {lastUpdate ? new Date(lastUpdate).toLocaleString() : "Not received"}</span>
         </section>
       )}
 
+      {result && (
+        <section className="panel">
+          <div className="section-head">
+            <h3>Breakout candidates</h3>
+            <span className="tag">Top {Math.min(5, result.breakoutCandidates.length)} highlighted</span>
+          </div>
+          <p className="hint">
+            Latest candle versus the previous 20. Candles may be incomplete or stale;
+            signals can change and are not orders. Volume-confirmed moves rank first,
+            then distance beyond the level in ATRs.
+          </p>
+          {!result.breakoutCandidates.length && <p>No breakout candidates found in successful analyses.</p>}
+          {result.breakoutCandidates.map(({ symbol: ticker, breakout, price, rank }) => (
+            <div className="breakout-row" key={ticker}>
+              <b>#{rank} {ticker} {rank <= 5 && "· Top 5"}</b>
+              <span>{breakout.direction} · candle close ₹{val(price)} · level ₹{val(breakout.level)}</span>
+              <span>Distance {val(breakout.distanceAtr)} ATR · {val(breakout.distancePercent)}%</span>
+              <span>Volume {breakout.volumeConfirmed === null ? "unavailable" : breakout.volumeConfirmed ? "confirmed" : "not confirmed"}
+                {breakout.volumeRatio !== null && ` · ${val(breakout.volumeRatio)}× prior average`}</span>
+              <span>Candle: {new Date(breakout.candleTime).toLocaleString()}</span>
+            </div>
+          ))}
+          {result.results.some((row) => row.error) && (
+            <details>
+              <summary>Show symbol errors</summary>
+              {result.results.filter((row) => row.error).map((row) => (
+                <p className="error" key={row.symbol}>{row.symbol}: {row.error}</p>
+              ))}
+            </details>
+          )}
+        </section>
+      )}
+
+      {result && <h3>Existing confluence Top 5</h3>}
       {(result?.topFive || result?.results)?.map((row) => (
         <section className="panel" key={row.symbol}>
           <div className="section-head">
             <h3>#{row.rank || "—"} {row.symbol}</h3>
-            <span className="score">AI score {row.score ?? 0}/100</span>
+            <span className="score">Confluence {row.score ?? 0}/100</span>
           </div>
           {row.error ? (
             <p className="error" role="alert">{row.error}</p>
@@ -223,8 +320,8 @@ function App() {
             <>
               <h2 className={`trend trend-${row.trend}`}>{row.trend} trend</h2>
               <p className="current-price">
-                Current price <b>₹{val(livePrices[row.symbol]?.price ?? row.price)}</b>
-                {livePrices[row.symbol] && <small> · live update</small>}
+                {livePrices[row.symbol] ? "Provider tick" : "Scan candle close"} <b>₹{val(livePrices[row.symbol]?.price ?? row.price)}</b>
+                {livePrices[row.symbol] && <small> · {new Date(livePrices[row.symbol].time).toLocaleString()}</small>}
               </p>
               {livePrices[row.symbol]?.ohlc && (
                 <p className="live-details" aria-live="polite">
@@ -274,6 +371,8 @@ function App() {
         </div>
         <div className="chips">{names.map((name) => <span key={name}>{name}</span>)}</div>
       </section>
+      </>
+      )}
       <footer>
         Rule-based technical confluence score (0–100), not a probability of profit.
         Verify market data and levels independently. Manual execution only; no order placement.
