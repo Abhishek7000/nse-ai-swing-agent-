@@ -12,9 +12,14 @@ A downloadable source bundle is available as
 
 Angel One data access stays disabled until backend credentials are configured and a
 protected SmartAPI login succeeds. An experimental FYERS adapter supports protected
-OAuth login, NSE equity instrument search, historical candles, quotes and depth. FYERS
-options and WebSocket streaming remain unavailable; live account access has
-not been verified. Credentials and broker tokens stay on the backend.
+OAuth login, instrument-master-validated NIFTY/BANKNIFTY/SENSEX option chains,
+historical candles, quotes, depth, and the official Node Data Socket SDK. FYERS account
+access and endpoint entitlements have not been verified. Credentials and broker tokens
+stay on the backend.
+
+The FYERS provider also ranks up to 100 NSE equities by fresh quote volume and runs
+in-process hourly and daily paper scans. The exchange holiday calendar is not integrated;
+scheduled results are volatile and are lost on backend restart.
 
 The backend selects `MARKET_DATA_PROVIDER=angelone` or `fyers` at startup. The React
 dashboard uses the selected backend provider; it does not switch brokers independently.

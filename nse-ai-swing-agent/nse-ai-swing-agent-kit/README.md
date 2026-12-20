@@ -61,25 +61,59 @@ expires after five minutes. Tokens are held in memory only, expire at the next
 06:30 IST cutoff, and are cleared on restart or protected
 `POST /api/auth/fyers/logout`; no remote token revocation is claimed.
 
-The FYERS adapter loads the published NSE cash symbol master, checks exact listed
-symbols, and calls the documented historical, quote and depth APIs. The protected
+The FYERS adapter loads the published NSE cash, BSE cash and derivatives symbol masters,
+checks exact listed symbols/contracts, and calls the documented historical, quote,
+depth and options-chain APIs. The protected
 `GET /api/market/instruments?q=...` and `GET /api/market/quotes?symbols=SBIN,TCS`
 and `GET /api/market/depth?symbol=SBIN` routes require `x-auth-protection-key`.
-Quote and depth exchange timestamps are not verified,
-so quote snapshots are explicitly marked unsuitable as fresh trading opportunities.
-The scanner uses completed bars but data can still be stale; inspect candle timestamps.
-Its default first 100 master entries are not liquidity-ranked, and daily scheduling,
-company-name display and a 1–2 week holding rule are not implemented.
+Quote `tt` is treated as the provider's last-trade timestamp when returned; absent or
+stale timestamps are not eligible for liquidity ranking. The depth API does not include
+a verified timestamp and its payload is labelled accordingly. Historical scan candles
+are validated and incomplete candles discarded before analysis. Existing indicator,
+breakout and confluence calculations run unchanged on FYERS candles.
 
-FYERS options chains/Greeks, WebSocket streaming and FYERS options dashboard
-are **not implemented**. The existing Angel One options and streaming integrations
-remain available when Angel One is selected. FYERS endpoint permissions, account
-access and actual live responses have not been verified. A working mock test is not
-proof of broker connectivity or entitlement.
+`GET /api/options/status` reports the index contracts detected from the current cash
+and derivatives masters. `GET /api/options/underlyings` and
+`POST /api/options/chain` require an authenticated FYERS session. The options chain
+supports NIFTY (`NSE:NIFTY50-INDEX`), BANKNIFTY (`NSE:NIFTYBANK-INDEX`) and SENSEX
+(`BSE:SENSEX-INDEX`) only when matching indices and CE/PE instruments are listed in
+the published masters. The chain's available expiry timestamps, strikes, symbols,
+lot sizes and CE/PE rows come from FYERS data and exact master entries; ATM is the
+nearest returned strike to the provider's underlying LTP. FYERS option Greeks are
+shown only when returned: its documentation specifies Theta per day and Vega per
+1 percentage-point IV change. Missing contract quotes, provider timestamps or Greeks
+are not synthesized. A contract with a missing or older-than-five-minute quote is
+marked stale and the chain is not marked fully available.
+
+FYERS live ticks use the official `fyers-api-v3` Data Socket SDK, with subscribe and
+unsubscribe support, SDK auto-reconnect (10 attempts), connection status and graceful
+disconnect. SDK-managed protocol heartbeat is used. Subscription limits and socket
+access vary by plan/account. `/api/health` and `/api/scheduler/status` show selected
+provider, authentication, last provider timestamp/request, connection and error state.
+The existing Angel One options and stream adapters remain selected and unchanged when
+`MARKET_DATA_PROVIDER=angelone`.
+
+The FYERS scanner ranks NSE equities by fresh quote volume, excludes missing/stale
+quote timestamps and requires 100 eligible symbols for a default scan. It returns the
+existing indicator analysis, breakout levels, confluence Top 5, company names where
+available, and ranking basis. It runs in-process paper scans hourly at 10:15–15:15
+IST and daily at 15:45 IST on weekdays; daily uses completed daily bars and hourly
+uses completed 1-hour bars. Exchange holidays are not checked, jobs do not persist
+across restarts, and missed intervals are not replayed. The existing holding-period
+and fundamentals limitations remain.
+
+FYERS strategy payoff analysis is unavailable; this integration does not add any
+order-placement path. FYERS endpoint permissions, account access and live responses
+remain unverified in this environment. A passing mock test is not proof of broker
+connectivity or entitlement.
 
 Reference: [FYERS authentication](https://fyers.in/api-docs/v3/api/authentication/individual-app/authentication-flow/),
 [historical data](https://fyers.in/api-docs/v3/api/market-data/historical-data/),
 [quotes](https://fyers.in/api-docs/v3/api/market-data/quotes/),
+[market depth](https://fyers.in/api-docs/v3/api/market-data/market-depth/),
+[option chain and Greeks](https://fyers.in/api-docs/v3/api/market-data/option-chain/),
+[Data Socket](https://fyers.in/api-docs/v3/api/websockets/data-socket/overview/),
+[official Node SDK](https://www.npmjs.com/package/fyers-api-v3),
 and [symbol master](https://fyers.in/api-docs/v3/api/market-information/symbol-master/symbol-master-json/).
 
 ## Android Termux setup

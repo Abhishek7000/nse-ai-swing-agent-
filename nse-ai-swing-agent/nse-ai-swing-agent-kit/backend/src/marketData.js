@@ -5,6 +5,7 @@ import { InstrumentMaster } from "./instrumentMaster.js";
 import { readAngelOneConfig, SmartApiAuth } from "./smartApiAuth.js";
 import { FyersAuth, readFyersConfig } from "./fyersAuth.js";
 import { createFyersAdapter, FyersInstruments } from "./fyersAdapter.js";
+import { FyersStream } from "./fyersStream.js";
 
 const currentDirectory = fileURLToPath(new URL(".", import.meta.url));
 let auth;
@@ -12,6 +13,7 @@ let instruments;
 let adapter;
 let stream = null;
 let fyersServices;
+let fyersStream = null;
 
 function getAngelOneServices() {
   if (!auth) {
@@ -36,7 +38,13 @@ function getConfiguredProvider() {
   try {
     if (providerName === "angelone") return { name: providerName, ...getAngelOneServices(), stream };
     if (!fyersServices) {
-      const fyersAuth = new FyersAuth({ config: readFyersConfig() });
+      const fyersAuth = new FyersAuth({
+        config: readFyersConfig(),
+        onLogout: () => {
+          fyersStream?.stop();
+          fyersStream = null;
+        },
+      });
       const fyersInstruments = new FyersInstruments();
       fyersServices = {
         auth: fyersAuth,
@@ -44,7 +52,7 @@ function getConfiguredProvider() {
         adapter: createFyersAdapter({ auth: fyersAuth, instruments: fyersInstruments }),
       };
     }
-    return { name: providerName, ...fyersServices, stream: null };
+    return { name: providerName, ...fyersServices, stream: fyersStream };
   } catch (error) {
     return { name: providerName, auth: null, instruments: null, adapter: null, stream: null, error: error.message };
   }
@@ -61,7 +69,7 @@ function getMarketDataStatus() {
     authenticated: authStatus?.authenticated || false,
     sessionExpiresAt: authStatus?.expiresAt || null,
     websocket: streamStatus || { connected: false, status: "disconnected", lastUpdate: null },
-    lastUpdate: configured?.adapter?.getStatus()?.lastUpdate || streamStatus?.lastUpdate || null,
+    lastUpdate: streamStatus?.lastUpdate || null,
     lastSuccessfulRequestAt: configured?.adapter?.getStatus()?.lastSuccessfulRequestAt || null,
     error: configured?.error || configured?.adapter?.getStatus()?.lastError || null,
   };
@@ -92,10 +100,15 @@ function setAngelOneStream(value) {
   stream = value;
 }
 
+function setFyersStream(value) {
+  fyersStream = value;
+}
+
 export {
   getAngelOneServicesIfConfigured,
   getConfiguredProvider,
   getCandles,
   getMarketDataStatus,
   setAngelOneStream,
+  setFyersStream,
 };

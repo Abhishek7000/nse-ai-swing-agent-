@@ -10,8 +10,10 @@ import {
   getConfiguredProvider,
   getMarketDataStatus,
   setAngelOneStream,
+  setFyersStream,
 } from "./marketData.js";
 import { AngelOneStream } from "./angelOneStream.js";
+import { FyersStream } from "./fyersStream.js";
 import { validateAuthProtectionKey } from "./smartApiAuth.js";
 import { MAX_SYMBOLS, rankBreakouts, rankResults, scanSymbols } from "./scanner.js";
 import {
@@ -20,6 +22,7 @@ import {
   selectAtmAlternatives,
 } from "./optionsIntelligence.js";
 import { analyzeUnderlyingTimeframes } from "./optionsMarketAnalysis.js";
+import { ScanScheduler } from "./scanScheduler.js";
 
 const app = express();
 const port = Number(process.env.PORT || 5000);
@@ -116,6 +119,7 @@ function createRequestLimiter({ maximum, windowMs }) {
 const authRateLimit = createRequestLimiter({ maximum: 3, windowMs: 60_000 });
 const scanRateLimit = createRequestLimiter({ maximum: 5, windowMs: 60_000 });
 const optionsRateLimit = createRequestLimiter({ maximum: 10, windowMs: 60_000 });
+let scheduler;
 
 function broadcast(event, payload) {
   const message = `event: ${event}\ndata: ${JSON.stringify(payload)}\n\n`;
@@ -125,15 +129,23 @@ function broadcast(event, payload) {
 }
 
 function attachStreamIfReady() {
-  const services = getAngelOneServicesIfConfigured();
+  const services = getConfiguredProvider();
   if (!services?.auth || !services.instruments || !services.auth.getStatus().authenticated) return null;
   if (!services.stream) {
-    const stream = new AngelOneStream({ auth: services.auth, instruments: services.instruments });
+    const stream = services.name === "fyers"
+      ? new FyersStream({ auth: services.auth })
+      : new AngelOneStream({ auth: services.auth, instruments: services.instruments });
     stream.on("tick", (tick) => broadcast("tick", tick));
     stream.on("status", (status) => broadcast("status", status));
     stream.on("session-expired", () => broadcast("status", { connected: false, status: "session-expired" }));
     stream.on("stream-error", () => console.error("Angel One market stream error; check provider connection status."));
-    setAngelOneStream(stream);
+    if (services.name === "fyers") setFyersStream(stream);
+    else setAngelOneStream(stream);
+    try { stream.start?.(); } catch (error) {
+      if (services.name === "fyers") setFyersStream(null);
+      else setAngelOneStream(null);
+      throw error;
+    }
     return stream;
   }
   return services.stream;
@@ -165,9 +177,12 @@ app.get("/api/health", (_, res) => {
     lastDataUpdate: marketData.lastUpdate,
     lastSuccessfulRequestAt: marketData.lastSuccessfulRequestAt,
     providerError: marketData.error,
+    scheduler: scheduler?.getStatus(),
     manualExecution: true,
   });
 });
+
+app.get("/api/scheduler/status", (_, res) => res.json(scheduler?.getStatus() || { enabled: false }));
 
 app.get("/api/config", (_, res) => {
   const marketData = getMarketDataStatus();
@@ -194,7 +209,23 @@ app.get("/api/config", (_, res) => {
 
 app.get("/api/options/status", async (_, res) => {
   if (getMarketDataStatus().provider === "fyers") {
-    return res.json({ configured: getMarketDataStatus().providerConfigured, available: false, reason: "FYERS options-chain integration is not yet available; Angel One options remain available when configured." });
+    const services = getConfiguredProvider();
+    try {
+      const underlyings = await services?.instruments?.getOptionUnderlyings();
+      return res.json({
+        configured: Boolean(services?.adapter),
+        authenticated: Boolean(services?.auth?.getStatus().authenticated),
+        available: Boolean(underlyings?.length && services?.auth?.getStatus().authenticated),
+        underlyings: underlyings || [],
+        reason: underlyings?.length
+          ? services.auth.getStatus().authenticated ? null : "Authenticate FYERS before requesting option quotes."
+          : "No supported index options are confirmed in the current FYERS exchange masters.",
+        greeks: "FYERS option-chain endpoint provides Delta, Gamma, Theta, Vega and IV when returned.",
+        websocket: "FYERS Data Socket for streaming equity/option symbols; account entitlement is unverified.",
+      });
+    } catch (error) {
+      return res.status(503).json({ available: false, error: error.message });
+    }
   }
   const services = getAngelOneServicesIfConfigured();
   const authenticated = Boolean(services?.auth?.getStatus().authenticated);
@@ -237,6 +268,14 @@ app.get("/api/options/status", async (_, res) => {
 });
 
 app.get("/api/options/underlyings", optionsRateLimit, async (_, res) => {
+  const provider = getConfiguredProvider();
+  if (provider?.name === "fyers") {
+    if (!provider.auth?.getStatus().authenticated) {
+      return res.status(503).json({ error: "Authenticate FYERS before inspecting option-chain availability.", available: false });
+    }
+    try { return res.json({ underlyings: await provider.instruments.getOptionUnderlyings() }); }
+    catch (error) { return res.status(503).json({ error: error.message, available: false }); }
+  }
   const services = await optionsRequestServices(res);
   if (!services) return;
   try {
@@ -248,6 +287,34 @@ app.get("/api/options/underlyings", optionsRateLimit, async (_, res) => {
 });
 
 app.post("/api/options/chain", optionsRateLimit, async (req, res) => {
+  const provider = getConfiguredProvider();
+  if (provider?.name === "fyers") {
+    if (!provider.auth?.getStatus().authenticated) {
+      return res.status(503).json({ error: "Authenticate FYERS before requesting an option chain.", available: false });
+    }
+    const { underlying, expiry, strikeCount = 10 } = req.body || {};
+    if (typeof underlying !== "string" || (expiry !== undefined && typeof expiry !== "string")
+      || !Number.isInteger(strikeCount) || strikeCount < 1 || strikeCount > 50) {
+      return res.status(400).json({ error: "Provide NIFTY, BANKNIFTY or listed SENSEX, optional expiry, and 1-50 strikes." });
+    }
+    try {
+      const chain = await provider.adapter.getOptionChain(underlying, expiry || null, strikeCount);
+      let websocket = { available: false, reason: "FYERS Data Socket is unavailable." };
+      const stream = attachStreamIfReady();
+      if (stream) {
+        try {
+          await stream.setSubscriptions(chain.contracts.slice()
+            .sort((left, right) => Math.abs(left.strike - chain.spot) - Math.abs(right.strike - chain.spot))
+            .slice(0, 100).map(({ symbol }) => symbol));
+          websocket = { available: true, status: stream.getStatus() };
+        } catch (error) { websocket = { available: false, reason: error.message }; }
+      }
+      return res.json({ ...chain, websocket, manualExecution: true });
+    } catch (error) {
+      return res.status(error.status || (error instanceof TypeError ? 400 : 502))
+        .json({ available: false, error: error.message });
+    }
+  }
   const services = await optionsRequestServices(res);
   if (!services) return;
   const { underlying, exchange, expiry, minVolume = 1, minOpenInterest = 0, maxSpreadPercent = 5 } = req.body || {};
@@ -305,6 +372,9 @@ app.post("/api/options/chain", optionsRateLimit, async (req, res) => {
 });
 
 app.post("/api/options/strategy", optionsRateLimit, async (req, res) => {
+  if (getMarketDataStatus().provider === "fyers") {
+    return res.status(503).json({ available: false, error: "FYERS strategy payoff integration is unavailable; no strategy data is fabricated." });
+  }
   const services = await optionsRequestServices(res);
   if (!services) return;
   const { underlying, exchange, expiry, strategy } = req.body || {};
@@ -465,8 +535,13 @@ app.post("/api/scan", scanRateLimit, async (req, res) => {
       slippagePercent = defaultSlippagePercent,
     } = req.body || {};
     const services = getConfiguredProvider();
-    const symbols = requestedSymbols ?? await services.instruments.getEquitySymbols(MAX_SYMBOLS);
-    const results = await scanSymbols({
+    const symbols = requestedSymbols ?? (services.name === "fyers"
+      ? await services.adapter.getLiquidEquitySymbols(MAX_SYMBOLS)
+      : await services.instruments.getEquitySymbols(MAX_SYMBOLS));
+    if (!requestedSymbols && symbols.length < MAX_SYMBOLS) {
+      return res.status(503).json({ error: `Only ${symbols.length} verified scan symbols are available; at least ${MAX_SYMBOLS} are required.` });
+    }
+    let results = await scanSymbols({
       symbols,
       timeframe,
       capital: Number(capital),
@@ -474,10 +549,23 @@ app.post("/api/scan", scanRateLimit, async (req, res) => {
       transactionCostPercent,
       slippagePercent,
     });
+    if (services.name === "fyers") {
+      results = await Promise.all(results.map(async (result) => {
+        try {
+          const instrument = await services.instruments.get(result.symbol);
+          return { ...result, companyName: instrument.name };
+        } catch { return result; }
+      }));
+    }
     const topFive = rankResults(results, 5);
     const breakoutCandidates = rankBreakouts(results);
     const stream = attachStreamIfReady();
-    if (stream) await stream.setSubscriptions(topFive.map(({ symbol }) => symbol));
+    if (stream) {
+      const subscriptions = services.name === "fyers"
+        ? await Promise.all(topFive.map(async ({ symbol }) => (await services.instruments.get(symbol)).ticker))
+        : topFive.map(({ symbol }) => symbol);
+      await stream.setSubscriptions(subscriptions);
+    }
     return res.json({
       timeframe,
       results,
@@ -485,6 +573,10 @@ app.post("/api/scan", scanRateLimit, async (req, res) => {
       breakoutCandidates,
       topFiveBreakouts: breakoutCandidates.slice(0, 5),
       symbolsScanned: results.length,
+      liquidityRanked: services.name === "fyers" && !requestedSymbols,
+      rankingBasis: services.name === "fyers" && !requestedSymbols
+        ? "Fresh FYERS quote volume; quotes with missing or older-than-five-minute timestamps excluded."
+        : "Existing provider symbol order.",
       generatedAt: new Date().toISOString(),
     });
   } catch (error) {
@@ -534,4 +626,36 @@ app.use((error, _, res, __) => {
   res.status(error.status || 500).json({ error: error.message || "Internal server error" });
 });
 
+function startScheduledScanner() {
+  scheduler = new ScanScheduler({
+    run: async (kind) => {
+      const services = getConfiguredProvider();
+      if (!services?.adapter || !services.auth?.getStatus().authenticated) {
+        return { skipped: true, reason: "Selected market-data provider is not authenticated." };
+      }
+      const timeframe = kind === "daily" ? "1day" : "1h";
+      const symbols = services.name === "fyers"
+        ? await services.adapter.getLiquidEquitySymbols(MAX_SYMBOLS)
+        : await services.instruments.getEquitySymbols(MAX_SYMBOLS);
+      if (symbols.length < MAX_SYMBOLS) {
+        throw new Error("The provider instrument master returned fewer than 100 scan symbols.");
+      }
+      const results = await scanSymbols({ symbols, timeframe });
+      const summary = {
+        kind,
+        timeframe,
+        symbolsScanned: results.length,
+        failedSymbols: results.filter(({ error }) => error).length,
+        topFive: rankResults(results, 5).map(({ symbol, score }) => ({ symbol, score })),
+        breakouts: rankBreakouts(results).slice(0, 5).map(({ symbol, breakout }) => ({ symbol, direction: breakout.direction })),
+      };
+      broadcast("scheduled-scan", summary);
+      return summary;
+    },
+  });
+  scheduler.on("scan-error", () => console.error("Scheduled market scan failed; inspect provider status and market data."));
+  scheduler.start();
+}
+
+startScheduledScanner();
 server.listen(port, host, () => console.log(`NSE Swing Agent API listening on ${port}`));

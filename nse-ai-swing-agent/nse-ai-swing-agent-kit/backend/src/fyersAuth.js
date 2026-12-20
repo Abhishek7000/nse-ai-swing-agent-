@@ -25,10 +25,11 @@ function nextExpiry(now) {
 }
 
 class FyersAuth {
-  constructor({ config, fetchImpl = globalThis.fetch, now = Date.now }) {
+  constructor({ config, fetchImpl = globalThis.fetch, now = Date.now, onLogout = () => {} }) {
     this.config = config;
     this.fetchImpl = fetchImpl;
     this.now = now;
+    this.onLogout = onLogout;
     this.session = null;
     this.pending = null;
   }
@@ -80,7 +81,7 @@ class FyersAuth {
   }
 
   getStatus() {
-    if (this.session && this.now() >= this.session.expiresAt) this.session = null;
+    if (this.session && this.now() >= this.session.expiresAt) this.logout();
     return { authenticated: Boolean(this.session), expiresAt: this.session ? new Date(this.session.expiresAt).toISOString() : null };
   }
 
@@ -90,8 +91,10 @@ class FyersAuth {
   }
 
   logout() {
+    const wasAuthenticated = Boolean(this.session);
     this.session = null;
     this.pending = null;
+    if (wasAuthenticated) this.onLogout();
   }
 }
 

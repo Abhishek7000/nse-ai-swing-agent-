@@ -422,10 +422,115 @@ function OptionsDashboard({ api, livePrices }) {
   );
 }
 
+function FyersOptionsDashboard({ api, livePrices }) {
+  const [underlyings, setUnderlyings] = useState([]);
+  const [selected, setSelected] = useState("");
+  const [expiry, setExpiry] = useState("");
+  const [chain, setChain] = useState(null);
+  const [error, setError] = useState("");
+  const [loading, setLoading] = useState(false);
+
+  useEffect(() => {
+    let active = true;
+    fetch(`${api}/api/options/status`)
+      .then(async (response) => {
+        const body = await response.json();
+        if (!response.ok) throw new Error(body.error || "FYERS options are unavailable.");
+        if (active) {
+          setUnderlyings(body.underlyings || []);
+          if (body.underlyings?.length) setSelected(body.underlyings[0].symbol);
+          if (!body.available) setError(body.reason || "FYERS options data is unavailable.");
+        }
+      })
+      .catch((loadError) => { if (active) setError(loadError.message); });
+    return () => { active = false; };
+  }, [api]);
+
+  async function loadChain(nextExpiry = expiry) {
+    if (!selected) return;
+    setLoading(true);
+    setError("");
+    try {
+      const response = await fetch(`${api}/api/options/chain`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ underlying: selected, expiry: nextExpiry || undefined, strikeCount: 10 }),
+      });
+      const body = await response.json();
+      if (!response.ok) throw new Error(body.error || "FYERS option chain is unavailable.");
+      setChain(body);
+      setExpiry(body.expiry);
+    } catch (loadError) {
+      setChain(null);
+      setError(loadError.message);
+    } finally { setLoading(false); }
+  }
+
+  const contracts = chain?.contracts || [];
+  return (
+    <section className="options-workspace">
+      <section className="panel">
+        <div className="section-head"><h3>FYERS Index Options</h3><span className="tag">Paper analysis only</span></div>
+        <p className="hint">Only underlyings with current FYERS cash and derivatives master entries are shown. SENSEX is included only when BSE listing data is present.</p>
+        <label>Index
+          <select value={selected} onChange={(event) => { setSelected(event.target.value); setChain(null); setExpiry(""); }}>
+            <option value="">Select listed index options</option>
+            {underlyings.map((item) => <option key={item.symbol} value={item.symbol}>{item.symbol} · {item.exchange}</option>)}
+          </select>
+        </label>
+        <label>Expiry from provider
+          <select value={expiry} onChange={(event) => setExpiry(event.target.value)}>
+            <option value="">Nearest listed expiry</option>
+            {(chain?.expiries || []).map((date) => <option value={date} key={date}>{date}</option>)}
+          </select>
+        </label>
+        <button type="button" disabled={!selected || loading} onClick={() => loadChain()}>
+          {loading ? "Loading provider chain…" : "Load FYERS option chain"}
+        </button>
+        {error && <div className="error" role="alert">{error}</div>}
+      </section>
+      {chain && (
+        <section className="panel">
+          <div className="section-head">
+            <h3>{chain.underlying.symbol} · {chain.expiry}</h3>
+            <span className="tag">ATM {chain.atmStrike === null ? "unavailable" : `₹${val(chain.atmStrike)}`}</span>
+          </div>
+          <p>Spot ₹{val(chain.spot)} · provider timestamp {chain.timestamp ? new Date(chain.timestamp).toLocaleString() : "not returned"} · latest quote {chain.generatedAt ? new Date(chain.generatedAt).toLocaleString() : "unavailable"}</p>
+          <p className="hint">{chain.warning}</p>
+          {!chain.available && <strong className="option-warning">Live chain is incomplete or quotes are stale; not a live opportunity.</strong>}
+          <div className="option-grid">
+            {contracts.map((contract) => {
+              const tick = livePrices[contract.symbol];
+              const tickAt = tick?.time ? Date.parse(tick.time) : Number.NaN;
+              const freshTick = Number.isFinite(tickAt) && Date.now() - tickAt <= 5 * 60_000;
+              return (
+                <article className="option-card" key={contract.symbol}>
+                  <div className="section-head"><b>{contract.symbol}</b><span className="tag">{contract.optionType} · {contract.moneyness || "—"}</span></div>
+                  <span>Strike ₹{val(contract.strike)} · lot {contract.lotSize ?? "unavailable"}</span>
+                  <span>LTP ₹{val(freshTick ? tick.price : contract.ltp)} · bid ₹{val(contract.bid)} · ask ₹{val(contract.ask)}</span>
+                  <span>Volume {val(contract.volume)} · OI {val(contract.openInterest)} · ΔOI {val(contract.changeInOpenInterest)}</span>
+                  <span>Provider quote: {contract.timestamp ? new Date(contract.timestamp).toLocaleString() : "timestamp unavailable"}</span>
+                  <span>Delta {val(contract.greeks?.delta)} · Gamma {val(contract.greeks?.gamma)} · Theta/day {val(contract.greeks?.thetaPerDay)}</span>
+                  <span>Vega/IV point {val(contract.greeks?.vegaPerIvPoint)} · IV {val(contract.greeks?.ivPercent)}%</span>
+                  {!contract.greeks && <small>Provider Greeks unavailable; no model values substituted.</small>}
+                  {contract.stale && <strong className="option-warning">Stale or timestamp-missing quote.</strong>}
+                </article>
+              );
+            })}
+          </div>
+        </section>
+      )}
+      <footer>FYERS strategy payoff and automatic execution are unavailable. This view does not place orders or promise outcomes.</footer>
+    </section>
+  );
+}
+
 function App() {
   const [health, setHealth] = useState("Checking API…");
   const [scannerEnabled, setScannerEnabled] = useState(false);
   const [provider, setProvider] = useState("unconfigured");
+  const [providerError, setProviderError] = useState("");
+  const [scheduledScan, setScheduledScan] = useState(null);
   const [authKey, setAuthKey] = useState("");
   const [marketStatus, setMarketStatus] = useState("disconnected");
   const [lastUpdate, setLastUpdate] = useState(null);
@@ -454,6 +559,7 @@ function App() {
         const enabled = status.scannerEnabled === true;
         setScannerEnabled(enabled);
         setProvider(status.marketData || "unconfigured");
+        setProviderError(status.providerError || "");
         setMarketStatus(status.marketDataStatus?.status || "disconnected");
         setLastUpdate(status.lastDataUpdate || null);
         setHealth("API online");
@@ -497,11 +603,16 @@ function App() {
     stream.addEventListener("tick", (event) => {
       try {
         const tick = JSON.parse(event.data);
-        setLivePrices((current) => ({ ...current, [tick.symbol]: tick }));
+        const equitySymbol = tick.symbol?.startsWith("NSE:")
+          ? tick.symbol.slice(4).replace(/-EQ$/, "") : tick.symbol;
+        setLivePrices((current) => ({ ...current, [tick.symbol]: tick, [equitySymbol]: tick }));
         setLastUpdate(tick.time);
       } catch {
         setMarketStatus("unavailable");
       }
+    });
+    stream.addEventListener("scheduled-scan", (event) => {
+      try { setScheduledScan(JSON.parse(event.data)); } catch { setScheduledScan(null); }
     });
     stream.onerror = () => setMarketStatus("reconnecting");
     return () => stream.close();
@@ -578,6 +689,8 @@ function App() {
         <div className="connection-status" role="status">
           <span>{health}</span>
           <span>{provider} · {scannerEnabled ? "authenticated" : "not authenticated"} · {marketStatus}</span>
+          {lastUpdate && <small>Last data: {new Date(lastUpdate).toLocaleTimeString()}</small>}
+          {providerError && <small className="option-warning">{providerError}</small>}
         </div>
       </header>
 
@@ -615,7 +728,9 @@ function App() {
           <p>{unavailable[tab]}</p>
         </section>
       ) : tab === "F&O Intelligence" ? (
-        <OptionsDashboard api={API} livePrices={livePrices} />
+        provider === "fyers"
+          ? <FyersOptionsDashboard api={API} livePrices={livePrices} />
+          : <OptionsDashboard api={API} livePrices={livePrices} />
       ) : (
       <>
       <section className="panel" aria-labelledby="scanner-title">
@@ -701,9 +816,18 @@ function App() {
       {result && (
         <section className="panel data-meta" aria-live="polite">
           <b>{result.symbolsScanned} symbols attempted · {result.timeframe}</b>
+          {result.liquidityRanked && <span>Liquidity-ranked by fresh quote volume</span>}
+          {result.rankingBasis && <span>{result.rankingBasis}</span>}
           <span>{result.results.filter((row) => row.error).length} symbols failed</span>
           <span>Last scan: {new Date(result.generatedAt).toLocaleString()}</span>
           <span>Last market update: {lastUpdate ? new Date(lastUpdate).toLocaleString() : "Not received"}</span>
+        </section>
+      )}
+      {scheduledScan && (
+        <section className="panel data-meta" aria-live="polite">
+          <b>Scheduled {scheduledScan.kind} paper scan</b>
+          <span>{scheduledScan.symbolsScanned} symbols · {scheduledScan.failedSymbols} unavailable</span>
+          <span>{new Date(scheduledScan.at || Date.now()).toLocaleString()}</span>
         </section>
       )}
 
@@ -752,7 +876,7 @@ function App() {
       {(result?.topFive || result?.results)?.map((row) => (
         <section className="panel" key={row.symbol}>
           <div className="section-head">
-            <h3>#{row.rank || "—"} {row.symbol}</h3>
+            <h3>#{row.rank || "—"} {row.symbol}{row.companyName && ` · ${row.companyName}`}</h3>
             <span className="score">Confluence {row.score ?? 0}/100</span>
           </div>
           {row.error ? (
