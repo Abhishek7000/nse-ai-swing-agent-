@@ -31,6 +31,104 @@ Requirements: Node.js 20.10+ and npm.
 
 The frontend uses `VITE_API_URL`; the default is `http://localhost:5000`.
 
+## Architecture and provider selection
+
+The Express backend selects the Angel One or FYERS adapter using
+`MARKET_DATA_PROVIDER=angelone` or `MARKET_DATA_PROVIDER=fyers` on startup.
+The selected adapter supplies historical candles to the existing indicator and
+scanner modules. Broker credentials and access tokens stay in backend memory.
+The React app displays the selected provider and paper research results. Changing
+providers requires editing the backend `.env` and restarting the backend.
+When FYERS is selected, the backend binds to `127.0.0.1` by default. Override
+`HOST` only behind an authenticated HTTPS deployment; the existing analysis and
+scanner routes are not a substitute for deployment-level access control.
+
+## FYERS (experimental; live account access unverified)
+
+Set `MARKET_DATA_PROVIDER=fyers`, `FYERS_APP_ID`, `FYERS_SECRET_KEY`,
+`FYERS_REDIRECT_URI`, and a strong random `AUTH_ENDPOINT_SECRET` in `backend/.env`.
+The redirect URI must exactly match the URI registered with FYERS and use
+`/api/auth/fyers/callback`. Use `http://localhost:5000/api/auth/fyers/callback`
+for a local phone setup; non-local redirects must use HTTPS. Never share `.env`,
+authorization codes, access tokens, or the protection key.
+
+From the local dashboard, enter the protection key and select **Start FYERS login**.
+Complete FYERS login and consent in the browser. After the callback reports success,
+return to the app and refresh. Alternatively, POST an empty body to
+`/api/auth/fyers/start` with `x-auth-protection-key`, visit the returned URL, and
+complete the callback in the same backend process. OAuth state is single-use and
+expires after five minutes. Tokens are held in memory only, expire at the next
+06:30 IST cutoff, and are cleared on restart or protected
+`POST /api/auth/fyers/logout`; no remote token revocation is claimed.
+
+The FYERS adapter loads the published NSE cash symbol master, checks exact listed
+symbols, and calls the documented historical, quote and depth APIs. The protected
+`GET /api/market/instruments?q=...` and `GET /api/market/quotes?symbols=SBIN,TCS`
+and `GET /api/market/depth?symbol=SBIN` routes require `x-auth-protection-key`.
+Quote and depth exchange timestamps are not verified,
+so quote snapshots are explicitly marked unsuitable as fresh trading opportunities.
+The scanner uses completed bars but data can still be stale; inspect candle timestamps.
+Its default first 100 master entries are not liquidity-ranked, and daily scheduling,
+company-name display and a 1–2 week holding rule are not implemented.
+
+FYERS options chains/Greeks, WebSocket streaming and FYERS options dashboard
+are **not implemented**. The existing Angel One options and streaming integrations
+remain available when Angel One is selected. FYERS endpoint permissions, account
+access and actual live responses have not been verified. A working mock test is not
+proof of broker connectivity or entitlement.
+
+Reference: [FYERS authentication](https://fyers.in/api-docs/v3/api/authentication/individual-app/authentication-flow/),
+[historical data](https://fyers.in/api-docs/v3/api/market-data/historical-data/),
+[quotes](https://fyers.in/api-docs/v3/api/market-data/quotes/),
+and [symbol master](https://fyers.in/api-docs/v3/api/market-information/symbol-master/symbol-master-json/).
+
+## Android Termux setup
+
+Use the maintained Termux app from F-Droid or GitHub, not the obsolete Play Store
+release. No cloud IDE is required. In Termux:
+
+```sh
+pkg update && pkg upgrade
+pkg install nodejs-lts git
+git config --global user.name "Your name"
+git config --global user.email "your-email@example.com"
+git clone https://github.com/Abhishek7000/nse-ai-swing-agent-.git
+cd nse-ai-swing-agent-
+git switch feature/fyers-api-integration
+cd nse-ai-swing-agent/nse-ai-swing-agent-kit
+cp backend/.env.example backend/.env
+```
+
+Edit `backend/.env` with a Termux editor (for example install `nano` with
+`pkg install nano` and run `nano backend/.env`). Set the FYERS fields above or
+select Angel One and set its fields below. Create your own long random
+`AUTH_ENDPOINT_SECRET`; do not commit `.env` or paste it into public logs.
+Register the exact localhost redirect with FYERS first; if FYERS does not allow
+your registered URI, use a securely hosted HTTPS callback you control instead.
+
+```sh
+npm --prefix backend install
+npm --prefix frontend install
+npm --prefix backend start
+```
+
+Open a second Termux session in the same kit directory and run:
+
+```sh
+npm --prefix frontend run dev -- --host 127.0.0.1
+```
+
+Open `http://localhost:5173` in the phone browser. Keep both Termux sessions
+running. Test with `npm --prefix backend test` and
+`npm --prefix frontend run build`. If npm fails, check `node --version` (20.10+),
+network connectivity and storage. If the app cannot connect, check both processes,
+ports 5000/5173, `FRONTEND_ORIGIN`, and `VITE_API_URL`. For FYERS login errors,
+check the exact registered redirect URI, app credentials, clock, and account
+permissions; tokens expire daily. Do not expose the dev server to untrusted networks.
+
+All signals are paper research only. No live order placement is implemented and
+neither scores nor hypothetical targets guarantee returns.
+
 ## Angel One SmartAPI configuration
 
 The backend includes SmartAPI login, token refresh/logout, historical NSE candles
@@ -82,7 +180,7 @@ breakout closes above the preceding 20 candles' highest high; a bearish breakout
 closes below their lowest low. Volume is confirmed only when it exceeds the mean
 volume of those 20 candles; a zero mean makes confirmation unavailable. Candidates
 rank confirmed volume first, then breakout distance in ATRs, then percentage distance.
-The latest candle may still be forming or stale, so these are provisional research
+The latest completed candle may still be stale, so these are provisional research
 signals, not verified or guaranteed trades. The dashboard offers 5-minute, 15-minute,
 1-hour, daily and weekly scans. Weekly candles aggregate available daily candles by
 Monday–Sunday in Asia/Kolkata, with first open/time, maximum high, minimum low, last

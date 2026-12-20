@@ -1,5 +1,7 @@
 import { BREAKOUT_LOOKBACK, analyzeCandles, findBreakout, validateRiskInputs } from "./analysis.js";
 import { getCandles } from "./marketData.js";
+import { isCandleComplete } from "./optionsMarketAnalysis.js";
+import { validateCandles } from "./indicators.js";
 
 const MAX_SYMBOLS = 100;
 const MAX_BREAKOUTS = 30;
@@ -55,7 +57,10 @@ async function scanSymbols({
       nextIndex += 1;
       const symbol = tickers[index];
       try {
-        const candles = await fetchCandles(symbol, timeframe);
+        const received = await fetchCandles(symbol, timeframe);
+        validateCandles(received);
+        const candles = received.filter((candle) => isCandleComplete(candle, timeframe));
+        if (!candles.length) throw new Error("No completed candles are available.");
         const analysis = analyzeCandles(candles, {
           capital,
           riskPercent,

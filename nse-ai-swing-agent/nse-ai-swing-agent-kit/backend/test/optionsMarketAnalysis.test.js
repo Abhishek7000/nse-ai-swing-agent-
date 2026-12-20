@@ -13,7 +13,8 @@ test("incomplete intraday, daily and weekly candles are excluded using NSE sessi
   assert.equal(isCandleComplete({ time: "2026-01-05T03:45:00Z" }, "1day", mondayAt0945), false);
   assert.equal(isCandleComplete({ time: "2026-01-05T03:45:00Z" }, "1day", utc("2026-01-05T10:00:00Z")), true);
   assert.equal(isCandleComplete({ time: "2026-01-05T03:45:00Z" }, "1w", utc("2026-01-09T04:29:00Z")), false);
-  assert.equal(isCandleComplete({ time: "2026-01-05T03:45:00Z" }, "1w", utc("2026-01-09T04:30:00Z")), true);
+  assert.equal(isCandleComplete({ time: "2026-01-05T03:45:00Z" }, "1w", utc("2026-01-09T04:30:00Z")), false);
+  assert.equal(isCandleComplete({ time: "2026-01-05T03:45:00Z" }, "1w", utc("2026-01-09T10:00:00Z")), true);
   assert.equal(isCandleComplete({ time: "2026-01-05T05:00:00Z" }, "5m", mondayAt0945), false);
 });
 

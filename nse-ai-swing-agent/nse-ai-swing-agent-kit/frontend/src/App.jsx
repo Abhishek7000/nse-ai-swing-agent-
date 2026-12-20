@@ -426,6 +426,7 @@ function App() {
   const [health, setHealth] = useState("Checking API…");
   const [scannerEnabled, setScannerEnabled] = useState(false);
   const [provider, setProvider] = useState("unconfigured");
+  const [authKey, setAuthKey] = useState("");
   const [marketStatus, setMarketStatus] = useState("disconnected");
   const [lastUpdate, setLastUpdate] = useState(null);
   const [livePrices, setLivePrices] = useState({});
@@ -535,6 +536,24 @@ function App() {
     }
   }
 
+  async function connectFyers() {
+    setError("");
+    try {
+      const response = await fetch(`${API}/api/auth/fyers/start`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "x-auth-protection-key": authKey },
+        body: "{}",
+      });
+      const body = await response.json();
+      if (!response.ok) throw new Error(body.error || "FYERS authentication is unavailable.");
+      const target = new URL(body.authorizationUrl);
+      if (target.origin !== "https://api-t1.fyers.in") throw new Error("Invalid FYERS authorization URL.");
+      window.location.assign(target.href);
+    } catch (authError) {
+      setError(authError.message);
+    }
+  }
+
   function selectTab(next) {
     scanId.current += 1;
     setScanning(false);
@@ -567,6 +586,19 @@ function App() {
         <h2>Scan smarter.<br />Research with a plan.</h2>
         <p>Technical confluence, risk sizing and structured levels — without automatic order placement.</p>
       </section>
+
+      {provider === "fyers" && !scannerEnabled && (
+        <section className="panel">
+          <h3>Connect FYERS</h3>
+          <p>Broker selection is configured on the backend. FYERS credentials and access tokens remain on the backend.</p>
+          <label>Backend authentication protection key
+            <input type="password" autoComplete="off" value={authKey} onChange={(event) => setAuthKey(event.target.value)} />
+          </label>
+          <button type="button" onClick={connectFyers}>Start FYERS login</button>
+          {error && <div className="error" role="alert">{error}</div>}
+          <p className="hint">After the FYERS callback succeeds, return to this app and refresh. Live data access is not yet verified.</p>
+        </section>
+      )}
 
       <nav className="tabs" aria-label="Research sections">
         {tabs.map((name) => (
@@ -659,7 +691,7 @@ function App() {
         </button>
         <p className="hint">
           {scannerEnabled
-            ? "Angel One session is authenticated. Results are research estimates only."
+            ? `${provider} session is authenticated. Results are research estimates only.`
             : "Live scanning is disabled until an authorised market-data adapter is configured. No sample prices or fake signals are shown."}
         </p>
         {tab === "Swing" && <p className="hint">A two-week holding limit and extended-swing fundamentals are not implemented.</p>}
@@ -682,9 +714,9 @@ function App() {
             <span className="tag">Top {Math.min(5, result.breakoutCandidates.length)} highlighted</span>
           </div>
           <p className="hint">
-            Latest candle versus the previous 20. Candles may be incomplete or stale;
+            Latest completed candle versus the previous 20. Data may be stale;
             signals can change and are not orders. Weekly bars are aggregated from available
-            daily candles and may be partial. Volume-confirmed moves rank first,
+            daily candles. Volume-confirmed moves rank first,
             then distance beyond the level in ATRs.
           </p>
           {!result.breakoutCandidates.length && <p>No breakout candidates found in successful analyses.</p>}

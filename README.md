@@ -11,4 +11,11 @@ A downloadable source bundle is available as
 [`nse-ai-swing-agent-development-kit.zip`](nse-ai-swing-agent-development-kit.zip).
 
 Angel One data access stays disabled until backend credentials are configured and a
-protected SmartAPI login succeeds. Credentials and tokens are never sent to React.
+protected SmartAPI login succeeds. An experimental FYERS adapter supports protected
+OAuth login, NSE equity instrument search, historical candles, quotes and depth. FYERS
+options and WebSocket streaming remain unavailable; live account access has
+not been verified. Credentials and broker tokens stay on the backend.
+
+The backend selects `MARKET_DATA_PROVIDER=angelone` or `fyers` at startup. The React
+dashboard uses the selected backend provider; it does not switch brokers independently.
+See the kit README for API details, security guidance and Android Termux setup.

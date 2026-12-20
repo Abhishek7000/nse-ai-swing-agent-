@@ -7,6 +7,7 @@ import { analyzeCandles } from "./analysis.js";
 import { getCandles } from "./marketData.js";
 import {
   getAngelOneServicesIfConfigured,
+  getConfiguredProvider,
   getMarketDataStatus,
   setAngelOneStream,
 } from "./marketData.js";
@@ -22,6 +23,7 @@ import { analyzeUnderlyingTimeframes } from "./optionsMarketAnalysis.js";
 
 const app = express();
 const port = Number(process.env.PORT || 5000);
+const host = process.env.HOST || (process.env.MARKET_DATA_PROVIDER?.trim() === "fyers" ? "127.0.0.1" : undefined);
 const server = createServer(app);
 const sseClients = new Set();
 function readPercentSetting(name, fallback, maximum) {
@@ -140,7 +142,7 @@ function attachStreamIfReady() {
 async function optionsRequestServices(res) {
   const marketData = getMarketDataStatus();
   if (!marketData.authenticated) {
-    res.status(503).json({ error: "Angel One is not authenticated. Option market data is unavailable.", available: false });
+    res.status(503).json({ error: "Options data is unavailable for the selected provider or session.", available: false });
     return null;
   }
   const services = getAngelOneServicesIfConfigured();
@@ -160,7 +162,9 @@ app.get("/api/health", (_, res) => {
     scannerEnabled: marketData.configured,
     marketDataStatus: marketData.websocket,
     authenticated: marketData.authenticated,
-    lastDataUpdate: marketData.websocket.lastUpdate,
+    lastDataUpdate: marketData.lastUpdate,
+    lastSuccessfulRequestAt: marketData.lastSuccessfulRequestAt,
+    providerError: marketData.error,
     manualExecution: true,
   });
 });
@@ -179,7 +183,7 @@ app.get("/api/config", (_, res) => {
     transactionCostPercent: defaultTransactionCostPercent,
     slippagePercent: defaultSlippagePercent,
     indicators: indicatorNames,
-    optionsEnabled: marketData.configured,
+    optionsEnabled: marketData.configured && marketData.provider === "angelone",
     options: {
       riskFreeRate: optionsRiskFreeRate,
       dividendYield: optionsDividendYield,
@@ -189,6 +193,9 @@ app.get("/api/config", (_, res) => {
 });
 
 app.get("/api/options/status", async (_, res) => {
+  if (getMarketDataStatus().provider === "fyers") {
+    return res.json({ configured: getMarketDataStatus().providerConfigured, available: false, reason: "FYERS options-chain integration is not yet available; Angel One options remain available when configured." });
+  }
   const services = getAngelOneServicesIfConfigured();
   const authenticated = Boolean(services?.auth?.getStatus().authenticated);
   if (!services?.instruments || !authenticated) {
@@ -370,6 +377,61 @@ app.post("/api/auth/login", authRateLimit, emptyAuthBody, authProtection, async 
   }
 });
 
+app.post("/api/auth/fyers/start", authRateLimit, emptyAuthBody, authProtection, (_, res) => {
+  const services = getConfiguredProvider();
+  if (services?.name !== "fyers" || !services.auth) {
+    return res.status(503).json({ error: services?.error || "FYERS is not configured as the active provider." });
+  }
+  res.set("Cache-Control", "no-store");
+  return res.json({ authorizationUrl: services.auth.authorizationUrl() });
+});
+
+app.get("/api/auth/fyers/callback", authRateLimit, async (req, res) => {
+  res.set({ "Cache-Control": "no-store", "Referrer-Policy": "no-referrer" });
+  const services = getConfiguredProvider();
+  if (services?.name !== "fyers" || !services.auth) return res.status(503).send("FYERS is not configured.");
+  try {
+    await services.auth.complete({ state: req.query.state, code: req.query.auth_code });
+    return res.type("text").send("FYERS authentication completed. Return to the app and refresh its status.");
+  } catch (error) {
+    return res.status(error.status || 502).type("text").send(error.message);
+  }
+});
+
+app.post("/api/auth/fyers/logout", authRateLimit, emptyAuthBody, authProtection, (_, res) => {
+  const services = getConfiguredProvider();
+  if (services?.name !== "fyers" || !services.auth) return res.status(503).json({ error: "FYERS is not configured." });
+  services.auth.logout();
+  return res.json({ loggedOut: true });
+});
+
+app.get("/api/market/instruments", authProtection, async (req, res) => {
+  const services = getConfiguredProvider();
+  if (services?.name !== "fyers" || !services.instruments) return res.status(503).json({ error: "FYERS instrument search is unavailable." });
+  try { return res.json({ instruments: await services.instruments.search(req.query.q) }); }
+  catch (error) { return res.status(error.status || (error instanceof TypeError ? 400 : 502)).json({ error: error.message }); }
+});
+
+app.get("/api/market/quotes", authProtection, async (req, res) => {
+  const services = getConfiguredProvider();
+  if (services?.name !== "fyers" || !services.adapter) return res.status(503).json({ error: "FYERS quotes are unavailable." });
+  try {
+    if (typeof req.query.symbols !== "string") throw new TypeError("Provide comma-separated symbols.");
+    return res.json({ quotes: await services.adapter.getQuotes(req.query.symbols.split(",")) });
+  } catch (error) { return res.status(error.status || (error instanceof TypeError ? 400 : 502)).json({ error: error.message }); }
+});
+
+app.get("/api/market/depth", authProtection, async (req, res) => {
+  const services = getConfiguredProvider();
+  if (services?.name !== "fyers" || !services.adapter) return res.status(503).json({ error: "FYERS market depth is unavailable." });
+  try {
+    if (typeof req.query.symbol !== "string" || !/^[A-Za-z0-9][A-Za-z0-9.&_-]{0,29}$/.test(req.query.symbol)) {
+      throw new TypeError("Provide one valid NSE equity symbol.");
+    }
+    return res.json(await services.adapter.getDepth(req.query.symbol));
+  } catch (error) { return res.status(error.status || (error instanceof TypeError ? 400 : 502)).json({ error: error.message }); }
+});
+
 app.post("/api/auth/logout", authRateLimit, emptyAuthBody, authProtection, async (_, res) => {
   const services = getAngelOneServicesIfConfigured();
   if (!services?.auth) return res.status(503).json({ error: "Angel One backend credentials are not configured." });
@@ -402,7 +464,7 @@ app.post("/api/scan", scanRateLimit, async (req, res) => {
       transactionCostPercent = defaultTransactionCostPercent,
       slippagePercent = defaultSlippagePercent,
     } = req.body || {};
-    const services = getAngelOneServicesIfConfigured();
+    const services = getConfiguredProvider();
     const symbols = requestedSymbols ?? await services.instruments.getEquitySymbols(MAX_SYMBOLS);
     const results = await scanSymbols({
       symbols,
@@ -472,4 +534,4 @@ app.use((error, _, res, __) => {
   res.status(error.status || 500).json({ error: error.message || "Internal server error" });
 });
 
-server.listen(port, () => console.log(`NSE Swing Agent API listening on ${port}`));
+server.listen(port, host, () => console.log(`NSE Swing Agent API listening on ${port}`));

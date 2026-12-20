@@ -23,10 +23,10 @@ function isCandleComplete(candle, timeframe, now = Date.now()) {
   if (timeframe === "1w") {
     const weekday = local.getUTCDay();
     const daysUntilFriday = (5 - weekday + 7) % 7;
-    const friday = Date.UTC(year, month, date + daysUntilFriday, 10, 0) - 330 * 60_000;
+    const friday = Date.UTC(year, month, date + daysUntilFriday, 15, 30) - 330 * 60_000;
     return now >= friday;
   }
-  const intervalMinutes = timeframe === "5m" ? 5 : timeframe === "15m" ? 15 : timeframe === "1h" ? 60 : null;
+  const intervalMinutes = timeframe === "1m" ? 1 : timeframe === "5m" ? 5 : timeframe === "15m" ? 15 : timeframe === "1h" ? 60 : null;
   if (intervalMinutes === null) return false;
   const sessionStart = 9 * 60 + 15;
   const sessionEnd = 15 * 60 + 30;

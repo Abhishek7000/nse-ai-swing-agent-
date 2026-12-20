@@ -151,6 +151,13 @@ test("scanner attaches breakout analysis without changing its existing analysis"
   assert.ok(Number.isFinite(results[0].score));
 });
 
+test("scanner excludes future incomplete candles from signals", async () => {
+  const latest = { ...candles.at(-1), time: "2099-01-05T04:15:00Z", high: 9999, close: 9998 };
+  const [result] = await scanSymbols({ symbols: ["AAA"], fetchCandles: async () => [...candles, latest] });
+  assert.equal(result.price, candles.at(-1).close);
+  assert.notEqual(result.breakout?.candleTime, latest.time);
+});
+
 test("scanner accepts all chart timeframes and forwards each to the provider", async () => {
   for (const timeframe of ["5m", "15m", "1h", "1day", "1w"]) {
     let receivedTimeframe;

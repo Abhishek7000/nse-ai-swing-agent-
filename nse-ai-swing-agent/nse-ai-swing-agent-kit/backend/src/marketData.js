@@ -3,12 +3,15 @@ import { fileURLToPath } from "node:url";
 import { createAngelOneAdapter } from "./angelOneAdapter.js";
 import { InstrumentMaster } from "./instrumentMaster.js";
 import { readAngelOneConfig, SmartApiAuth } from "./smartApiAuth.js";
+import { FyersAuth, readFyersConfig } from "./fyersAuth.js";
+import { createFyersAdapter, FyersInstruments } from "./fyersAdapter.js";
 
 const currentDirectory = fileURLToPath(new URL(".", import.meta.url));
 let auth;
 let instruments;
 let adapter;
 let stream = null;
+let fyersServices;
 
 function getAngelOneServices() {
   if (!auth) {
@@ -29,12 +32,21 @@ function getAngelOneServices() {
 
 function getConfiguredProvider() {
   const providerName = process.env.MARKET_DATA_PROVIDER?.trim();
-  if (providerName !== "angelone") return null;
+  if (!["angelone", "fyers"].includes(providerName)) return null;
   try {
-    const services = getAngelOneServices();
-    return { name: providerName, ...services, stream };
-  } catch {
-    return { name: providerName, auth: null, instruments: null, adapter: null, stream };
+    if (providerName === "angelone") return { name: providerName, ...getAngelOneServices(), stream };
+    if (!fyersServices) {
+      const fyersAuth = new FyersAuth({ config: readFyersConfig() });
+      const fyersInstruments = new FyersInstruments();
+      fyersServices = {
+        auth: fyersAuth,
+        instruments: fyersInstruments,
+        adapter: createFyersAdapter({ auth: fyersAuth, instruments: fyersInstruments }),
+      };
+    }
+    return { name: providerName, ...fyersServices, stream: null };
+  } catch (error) {
+    return { name: providerName, auth: null, instruments: null, adapter: null, stream: null, error: error.message };
   }
 }
 
@@ -49,6 +61,9 @@ function getMarketDataStatus() {
     authenticated: authStatus?.authenticated || false,
     sessionExpiresAt: authStatus?.expiresAt || null,
     websocket: streamStatus || { connected: false, status: "disconnected", lastUpdate: null },
+    lastUpdate: configured?.adapter?.getStatus()?.lastUpdate || streamStatus?.lastUpdate || null,
+    lastSuccessfulRequestAt: configured?.adapter?.getStatus()?.lastSuccessfulRequestAt || null,
+    error: configured?.error || configured?.adapter?.getStatus()?.lastError || null,
   };
 }
 
@@ -61,7 +76,7 @@ async function getCandles(symbol, timeframe, options) {
     );
   }
   if (!configured.auth.getStatus().authenticated) {
-    throw Object.assign(new Error("Angel One is not authenticated. Authenticate the backend session first."), {
+    throw Object.assign(new Error(`${configured.name} is not authenticated. Authenticate the backend session first.`), {
       status: 503,
     });
   }
@@ -69,7 +84,8 @@ async function getCandles(symbol, timeframe, options) {
 }
 
 function getAngelOneServicesIfConfigured() {
-  return getConfiguredProvider();
+  const provider = getConfiguredProvider();
+  return provider?.name === "angelone" ? provider : null;
 }
 
 function setAngelOneStream(value) {
@@ -78,6 +94,7 @@ function setAngelOneStream(value) {
 
 export {
   getAngelOneServicesIfConfigured,
+  getConfiguredProvider,
   getCandles,
   getMarketDataStatus,
   setAngelOneStream,
