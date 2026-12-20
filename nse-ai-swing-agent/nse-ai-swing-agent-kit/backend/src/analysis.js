@@ -2,6 +2,65 @@ import { calculateIndicators, validateCandles } from "./indicators.js";
 
 const isFiniteNumber = (value) => typeof value === "number" && Number.isFinite(value);
 const unavailable = (value) => value === null || value === undefined;
+const BREAKOUT_LOOKBACK = 20;
+
+function findBreakout(candles, atr) {
+  if (candles.length <= BREAKOUT_LOOKBACK) return null;
+  const previous = candles.slice(-BREAKOUT_LOOKBACK - 1, -1);
+  const latest = candles.at(-1);
+  const resistance = Math.max(...previous.map((candle) => candle.high));
+  const support = Math.min(...previous.map((candle) => candle.low));
+  const direction = latest.close > resistance ? "bullish" : latest.close < support ? "bearish" : null;
+  if (!direction) return null;
+
+  const level = direction === "bullish" ? resistance : support;
+  const averageVolume = previous.reduce((sum, candle) => sum + candle.volume, 0) / previous.length;
+  const volumeRatio = averageVolume > 0 ? latest.volume / averageVolume : null;
+  return {
+    direction,
+    level,
+    candleTime: latest.time,
+    volume: latest.volume,
+    averageVolume,
+    volumeRatio,
+    volumeConfirmed: volumeRatio === null ? null : volumeRatio > 1,
+    distancePercent: Math.abs(latest.close - level) / level * 100,
+    distanceAtr: Number.isFinite(atr) && atr > 0 ? Math.abs(latest.close - level) / atr : null,
+  };
+}
+
+function breakoutSignal(breakout, price, atr) {
+  if (!breakout) {
+    return { action: "WAIT", note: "No 20-candle breakout; wait for a setup." };
+  }
+  if (breakout.direction === "bearish") {
+    return {
+      action: "SELL",
+      note: "Bearish breakdown: consider exiting an existing long; this is not a short-sale plan.",
+      exitConditions: [{ type: "breakdown", price: breakout.level, condition: "close below" }],
+    };
+  }
+  if (!Number.isFinite(atr) || atr <= 0 || price <= 1.5 * atr) {
+    return { action: "WAIT", note: "Bullish breakout detected, but valid ATR-based levels are unavailable." };
+  }
+  const stopLoss = price - 1.5 * atr;
+  const target1 = price + 2 * atr;
+  const target2 = price + 3 * atr;
+  return {
+    action: "BUY",
+    entry: price,
+    stopLoss,
+    target1,
+    target2,
+    exitConditions: [
+      { type: "stop-loss", price: stopLoss, condition: "at or below" },
+      { type: "target1", price: target1, condition: "at or above" },
+      { type: "target2", price: target2, condition: "at or above" },
+      { type: "failed-breakout", price: breakout.level, condition: "close below" },
+    ],
+    note: "Illustrative candle-close entry; exits are manual and fills are not guaranteed.",
+  };
+}
 
 function validateRiskInputs(capital, riskPercent) {
   if (!isFiniteNumber(capital) || capital <= 0) {
@@ -32,7 +91,12 @@ function analyzeCandles(candles, {
   if (typeof timeframe !== "string" || !/^[a-zA-Z0-9_-]{1,20}$/.test(timeframe)) {
     throw new TypeError("Timeframe must be a non-empty identifier of at most 20 characters.");
   }
+  const isWeekly = timeframe.toLowerCase() === "1w";
   const indicators = calculateIndicators(candles);
+  if (isWeekly) {
+    indicators.vwap = null;
+    indicators.pivots = null;
+  }
   const price = indicators.price;
   const readings = [];
   let positiveWeight = 0;
@@ -80,7 +144,7 @@ function analyzeCandles(candles, {
     );
   }
 
-  const isIntraday = !/^(1d|1day|day|daily)$/i.test(timeframe);
+  const isIntraday = !/^(1d|1day|day|daily|1w)$/i.test(timeframe);
   if (isIntraday) {
     compare(
       "Price / session VWAP",
@@ -97,7 +161,7 @@ function analyzeCandles(candles, {
       indicators.vwap,
       6,
       "unavailable",
-      "VWAP is an intraday measure and is not used as a daily-candle trend vote.",
+      "VWAP is an intraday measure and is not used as a daily or weekly trend vote.",
     );
   }
 
@@ -193,7 +257,9 @@ function analyzeCandles(candles, {
   }
 
   if (unavailable(indicators.pivots)) {
-    addReading("Previous-session pivots", null, 3, "unavailable", "Pivot levels require a completed previous session.");
+    addReading("Previous-session pivots", null, 3, "unavailable", isWeekly
+      ? "Previous-session pivots are unavailable from weekly candles."
+      : "Pivot levels require a completed previous session.");
   } else {
     compare(
       "Price / pivot",
@@ -248,6 +314,7 @@ function analyzeCandles(candles, {
   }
 
   const riskAmount = capital * riskPercent / 100;
+  const breakout = findBreakout(candles, atrValue);
   return {
     trend,
     stance: trend === "bullish"
@@ -278,10 +345,14 @@ function analyzeCandles(candles, {
       riskPerShare,
     },
     indicators,
+    breakout,
+    signal: candles.length <= BREAKOUT_LOOKBACK
+      ? { action: "WAIT", note: "Breakout analysis requires at least 21 candles." }
+      : breakoutSignal(breakout, price, atrValue),
     readings,
     reasons: readings.map((reading) => reading.explanation),
     disclaimer: "Research estimates based only on supplied candles; verify data and levels. Manual execution only, not investment advice.",
   };
 }
 
-export { analyzeCandles, validateRiskInputs };
+export { BREAKOUT_LOOKBACK, analyzeCandles, breakoutSignal, findBreakout, validateRiskInputs };

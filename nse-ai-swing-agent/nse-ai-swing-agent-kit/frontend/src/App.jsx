@@ -11,7 +11,7 @@ const tabs = [
   "Options Hedging", "MCX Commodities", "News", "Watchlist",
 ];
 const unavailable = {
-  "Index Options": "Option-chain data and account access have not been verified or integrated.",
+  "Index Options": "F&O, option-chain data, options Greeks and account access have not been verified or integrated.",
   "Options Hedging": "Paper strategy analysis is not implemented; no option legs or payoff data are available.",
   "MCX Commodities": "MCX account access and commodity data have not been verified or integrated.",
   News: "No authorised news or fundamentals provider is configured.",
@@ -204,6 +204,7 @@ function App() {
             <option value="15m">15 minutes</option>
             <option value="1h">1 hour</option>
             <option value="1day">Daily</option>
+            <option value="1w">Weekly</option>
           </select>
         </label>
         <label>
@@ -282,14 +283,22 @@ function App() {
           </div>
           <p className="hint">
             Latest candle versus the previous 20. Candles may be incomplete or stale;
-            signals can change and are not orders. Volume-confirmed moves rank first,
+            signals can change and are not orders. Weekly bars are aggregated from available
+            daily candles and may be partial. Volume-confirmed moves rank first,
             then distance beyond the level in ATRs.
           </p>
           {!result.breakoutCandidates.length && <p>No breakout candidates found in successful analyses.</p>}
-          {result.breakoutCandidates.map(({ symbol: ticker, breakout, price, rank }) => (
+          {result.breakoutCandidates.map(({ symbol: ticker, breakout, signal, price, rank }) => (
             <div className="breakout-row" key={ticker}>
               <b>#{rank} {ticker} {rank <= 5 && "· Top 5"}</b>
               <span>{breakout.direction} · candle close ₹{val(price)} · level ₹{val(breakout.level)}</span>
+              <span>Signal: {signal.action} · {signal.note}</span>
+              {signal.action === "BUY" && (
+                <span>Entry ₹{val(signal.entry)} · Stop ₹{val(signal.stopLoss)} · Targets ₹{val(signal.target1)} / ₹{val(signal.target2)}</span>
+              )}
+              {signal.exitConditions?.map((exit) => (
+                <span key={exit.type}>Exit: {exit.type} · {exit.condition} ₹{val(exit.price)}</span>
+              ))}
               <span>Distance {val(breakout.distanceAtr)} ATR · {val(breakout.distancePercent)}%</span>
               <span>Volume {breakout.volumeConfirmed === null ? "unavailable" : breakout.volumeConfirmed ? "confirmed" : "not confirmed"}
                 {breakout.volumeRatio !== null && ` · ${val(breakout.volumeRatio)}× prior average`}</span>
@@ -331,6 +340,8 @@ function App() {
                     : ""}
                 </p>
               )}
+              <h4>Confluence trend plan (separate from breakout signal)</h4>
+              <p className="hint">Breakout signal: {row.signal?.action} · {row.signal?.note}</p>
               <div className="levels">
                 <div><small>Entry estimate</small><b>₹{val(row.entry)}</b></div>
                 <div><small>Stop loss</small><b>₹{val(row.stopLoss)}</b></div>

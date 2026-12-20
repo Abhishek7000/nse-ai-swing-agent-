@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { analyzeCandles } from "../src/analysis.js";
+import { analyzeCandles, breakoutSignal } from "../src/analysis.js";
 
 function trendCandles(direction, length = 240) {
   const start = Date.UTC(2025, 0, 1, 4);
@@ -91,4 +91,46 @@ test("analysis suppresses short targets that would be non-positive", () => {
   assert.equal(result.target2, null);
   assert.equal(result.position.quantity, 0);
   assert.match(result.planNote, /non-positive price/);
+});
+
+test("breakout research supplies BUY levels and manual exit conditions independently of trend", () => {
+  const candles = trendCandles("up", 22);
+  const last = candles.at(-1);
+  last.close += 3;
+  last.high = last.close + 1;
+  const { breakout, signal, indicators } = analyzeCandles(candles);
+  assert.equal(breakout.direction, "bullish");
+  assert.equal(signal.action, "BUY");
+  assert.equal(signal.entry, last.close);
+  assert.equal(signal.stopLoss, last.close - 1.5 * indicators.atr14);
+  assert.equal(signal.target1, last.close + 2 * indicators.atr14);
+  assert.equal(signal.target2, last.close + 3 * indicators.atr14);
+  assert.deepEqual(signal.exitConditions.map(({ type }) => type), [
+    "stop-loss", "target1", "target2", "failed-breakout",
+  ]);
+  assert.equal(signal.exitConditions.at(-1).price, breakout.level);
+});
+
+test("bearish breakouts signal exit-long; insufficient or invalid setups wait", () => {
+  const candles = trendCandles("down", 22);
+  const last = candles.at(-1);
+  last.close -= 3;
+  last.low = last.close - 1;
+  const { signal, breakout } = analyzeCandles(candles);
+  assert.equal(signal.action, "SELL");
+  assert.match(signal.note, /not a short-sale plan/);
+  assert.equal(signal.exitConditions[0].price, breakout.level);
+  assert.equal(analyzeCandles(candles.slice(0, 20)).signal.action, "WAIT");
+  assert.match(analyzeCandles(candles.slice(0, 20)).signal.note, /21 candles/);
+  assert.equal(breakoutSignal({ direction: "bullish" }, 10, null).action, "WAIT");
+  assert.equal(breakoutSignal({ direction: "bullish" }, 1, 1).action, "WAIT");
+  assert.equal(breakoutSignal(null, 10, 1).action, "WAIT");
+});
+
+test("weekly analysis does not treat weekly bars as session VWAP or pivots", () => {
+  const result = analyzeCandles(trendCandles("up", 40), { timeframe: "1W" });
+  assert.equal(result.indicators.vwap, null);
+  assert.equal(result.indicators.pivots, null);
+  assert.equal(result.readings.find(({ name }) => name === "Session VWAP").bias, "unavailable");
+  assert.equal(result.readings.find(({ name }) => name === "Previous-session pivots").bias, "unavailable");
 });

@@ -151,16 +151,19 @@ test("scanner attaches breakout analysis without changing its existing analysis"
   assert.ok(Number.isFinite(results[0].score));
 });
 
-test("scanner accepts hourly candles and forwards the timeframe to the provider", async () => {
-  let receivedTimeframe;
-  const results = await scanSymbols({
-    symbols: ["AAA"],
-    timeframe: "1h",
-    fetchCandles: async (_symbol, timeframe) => {
-      receivedTimeframe = timeframe;
-      return candles;
-    },
-  });
-  assert.equal(receivedTimeframe, "1h");
-  assert.equal(results[0].error, undefined);
+test("scanner accepts all chart timeframes and forwards each to the provider", async () => {
+  for (const timeframe of ["5m", "15m", "1h", "1day", "1w"]) {
+    let receivedTimeframe;
+    const results = await scanSymbols({
+      symbols: ["AAA"],
+      timeframe,
+      fetchCandles: async (_symbol, requested) => {
+        receivedTimeframe = requested;
+        return candles;
+      },
+    });
+    assert.equal(receivedTimeframe, timeframe);
+    assert.equal(results[0].error, undefined);
+    assert.ok(["BUY", "SELL", "WAIT"].includes(results[0].signal.action));
+  }
 });

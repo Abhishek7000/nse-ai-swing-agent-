@@ -11,12 +11,13 @@ const INTERVALS = Object.freeze({
   "1d": { api: "ONE_DAY", maxDays: 2000, defaultDays: 400 },
   "1day": { api: "ONE_DAY", maxDays: 2000, defaultDays: 400 },
   "daily": { api: "ONE_DAY", maxDays: 2000, defaultDays: 400 },
+  "1w": { api: "ONE_DAY", maxDays: 2000, defaultDays: 1800 },
 });
 const CACHE_TTL_MS = 60_000;
 
 function normalizeInterval(timeframe) {
   const interval = INTERVALS[timeframe];
-  if (!interval) throw new TypeError("Timeframe must be one of 1m, 5m, 15m, 1h, or 1day.");
+  if (!interval) throw new TypeError("Timeframe must be one of 1m, 5m, 15m, 1h, 1day, or 1w.");
   return interval;
 }
 
@@ -85,6 +86,30 @@ function parseHistoricalCandles(payload) {
   return candles;
 }
 
+function aggregateWeeklyCandles(candles) {
+  validateCandles(candles);
+  const weeks = [];
+  let currentWeek;
+  for (const candle of candles) {
+    const time = typeof candle.time === "number" && Math.abs(candle.time) < 1e11
+      ? candle.time * 1000 : candle.time;
+    const localDate = new Date(new Date(time).getTime() + 330 * 60_000);
+    const day = Date.UTC(localDate.getUTCFullYear(), localDate.getUTCMonth(), localDate.getUTCDate());
+    const week = day - ((localDate.getUTCDay() + 6) % 7) * 86400_000;
+    if (week !== currentWeek) {
+      weeks.push({ ...candle });
+      currentWeek = week;
+    } else {
+      const aggregate = weeks.at(-1);
+      aggregate.high = Math.max(aggregate.high, candle.high);
+      aggregate.low = Math.min(aggregate.low, candle.low);
+      aggregate.close = candle.close;
+      aggregate.volume += candle.volume;
+    }
+  }
+  return weeks;
+}
+
 function createAngelOneAdapter({
   auth,
   instruments = new InstrumentMaster(),
@@ -105,7 +130,7 @@ function createAngelOneAdapter({
   async function getCandles(symbol, timeframe = "1day", options = {}) {
     const normalized = typeof symbol === "string" ? symbol.trim().toUpperCase() : "";
     const range = normalizeDateRange(timeframe, options, now());
-    const cacheKey = `${normalized}:${range.interval}:${range.from}:${range.to}`;
+    const cacheKey = `${normalized}:${timeframe === "1w" ? "weekly" : range.interval}:${range.from}:${range.to}`;
     const cached = cache.get(cacheKey);
     if (cached && now() - cached.createdAt < cacheTtlMs) return cached.candles;
     if (pending.has(cacheKey)) return pending.get(cacheKey);
@@ -158,7 +183,8 @@ function createAngelOneAdapter({
             if (response.status === 401) auth.invalidateSession?.();
             throw error;
           }
-          const candles = parseHistoricalCandles(result);
+          const dailyCandles = parseHistoricalCandles(result);
+          const candles = timeframe === "1w" ? aggregateWeeklyCandles(dailyCandles) : dailyCandles;
           cache.set(cacheKey, { candles, createdAt: now() });
           return candles;
         } catch (error) {
@@ -192,6 +218,7 @@ function createAngelOneAdapter({
 export {
   CACHE_TTL_MS,
   INTERVALS,
+  aggregateWeeklyCandles,
   createAngelOneAdapter,
   formatSmartApiDate,
   normalizeDateRange,

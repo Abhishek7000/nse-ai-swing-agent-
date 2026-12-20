@@ -16,8 +16,8 @@ probability of profit.
 Calculations require finite, positive OHLC prices, non-negative volume, valid timestamps
 and strictly chronological candles. Invalid or missing candles are rejected, and
 indicator warm-up values remain `null`. VWAP resets at each NSE session (Asia/Kolkata);
-daily candles are not treated as an intraday VWAP signal. Pivots use the previous
-completed session.
+daily and weekly candles are not treated as an intraday VWAP signal. Pivots use the previous
+completed session; weekly candles cannot provide previous-session pivots.
 
 ## Run locally
 
@@ -34,7 +34,7 @@ The frontend uses `VITE_API_URL`; the default is `http://localhost:5000`.
 ## Angel One SmartAPI configuration
 
 The backend includes SmartAPI login, token refresh/logout, historical NSE candles
-(1-minute, 5-minute, 15-minute, 1-hour and daily), a daily-cached official instrument master,
+(1-minute, 5-minute, 15-minute, 1-hour and daily), weekly aggregation, a daily-cached official instrument master,
 and Angel One's market-data WebSocket. Data remains unavailable until credentials are
 configured and the protected login endpoint succeeds. No API credentials, JWT, refresh
 token, or feed token are sent to React.
@@ -83,12 +83,24 @@ closes below their lowest low. Volume is confirmed only when it exceeds the mean
 volume of those 20 candles; a zero mean makes confirmation unavailable. Candidates
 rank confirmed volume first, then breakout distance in ATRs, then percentage distance.
 The latest candle may still be forming or stale, so these are provisional research
-signals, not verified or guaranteed trades. The dashboard offers 5-minute, 15-minute
-1-hour and daily scans; weekly support is not yet implemented. Intraday and swing
+signals, not verified or guaranteed trades. The dashboard offers 5-minute, 15-minute,
+1-hour, daily and weekly scans. Weekly candles aggregate available daily candles by
+Monday–Sunday in Asia/Kolkata, with first open/time, maximum high, minimum low, last
+close and summed volume. The first and last weeks can be partial, including when a
+requested range starts or ends midweek; missing provider days are not filled. Weekly
+requests use daily history (default 1800 calendar days, maximum 2000).
+
+Breakout analysis is separate from the existing confluence trend plan. A bullish
+20-candle breakout yields a research BUY when ATR-based levels are valid: entry at
+the latest candle close, stop 1.5 ATR below, targets 2 and 3 ATR above. Exit conditions
+are the stop, either target, or a close below the breakout level. A bearish breakdown
+is a SELL/exit-long signal, not a short-sale plan; no breakout or invalid bullish
+levels means WAIT. Volume confirmation affects ranking, not the signal. Levels do not
+represent executable prices and gaps or slippage may cause different fills. Intraday and swing
 tabs share the scanner; a two-week holding limit and extended-swing fundamentals are
 not yet implemented.
 
-Index options, options hedging, MCX, news and watchlist tabs are placeholders, not
+F&O, index options and Greeks, options hedging, MCX, news and watchlist tabs are placeholders, not
 implemented features. SmartAPI segment entitlements and real connectivity must be
 verified on the user's own account; news and fundamentals need an authorised provider.
 

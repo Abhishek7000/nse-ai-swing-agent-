@@ -125,8 +125,15 @@ test("indicator bundle includes every requested family with correct warm-up valu
   const candles = candlesFromCloses(Array.from({ length: 220 }, (_, index) => 100 + index));
   const result = calculateIndicators(candles);
   assert.equal(result.price, 319);
-  assert.notEqual(result.ema[9], null);
-  assert.notEqual(result.sma[200], null);
+  for (const period of [9, 21, 50, 200]) {
+    assert.equal(result.ema[period], ema(candles.map(({ close }) => close), period).at(-1));
+  }
+  for (const period of [20, 50, 100, 200]) {
+    assert.equal(result.sma[period], sma(candles.map(({ close }) => close), period).at(-1));
+  }
+  assert.notEqual(result.vwap, null);
+  assert.notEqual(result.bollinger.upper, null);
+  assert.notEqual(result.bollinger.lower, null);
   assert.notEqual(result.macd.histogram, null);
   assert.notEqual(result.rsi14, null);
   assert.notEqual(result.atr14, null);
